@@ -130,6 +130,9 @@ def normalize_text_for_tts(seg_text: str) -> str:
         ("弹出", "谈出"),
         ("弹框", "谈框"),
         ("弹层", "谈层"),
+        ("微调", "微条"),
+        ("调优", "条优"),
+        ("调试", "条试"),
     )
     for src_w, dst_w in polyphone_fixes:
         s = s.replace(src_w, dst_w)
