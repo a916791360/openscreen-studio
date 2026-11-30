@@ -124,6 +124,15 @@ def normalize_text_for_tts(seg_text: str) -> str:
     )
     # 版本号 V3.2 -> V三点二
     s = re.sub(r"(\d+)\.(\d+)", lambda m: _int_to_cn(int(m.group(1))) + "点" + m.group(2).translate(digits_map), s)
+    # 软件教程高频多音字发音纠偏（仅影响发声，SRT 字幕仍保留原始汉字）
+    polyphone_fixes = (
+        ("弹窗", "谈窗"),
+        ("弹出", "谈出"),
+        ("弹框", "谈框"),
+        ("弹层", "谈层"),
+    )
+    for src_w, dst_w in polyphone_fixes:
+        s = s.replace(src_w, dst_w)
     return s
 
 
