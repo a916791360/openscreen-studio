@@ -13,6 +13,7 @@ SPDX-License-Identifier: MIT
 """
 
 import array
+import base64
 import json
 import math
 import os
@@ -30,6 +31,8 @@ from pathlib import Path
 
 # 中文自然朗读语速（字/秒，包含字间停顿，以 Edge-TTS 神经网络男/女声为实测基准）
 CHARS_PER_SECOND = 4.3
+# 英文自然朗读语速（词/秒，约 145 WPM）
+WORDS_PER_SECOND = 2.4
 
 def get_openscreen_base_dirs() -> list:
     """【V3.3 跨平台】枚举当前操作系统下所有可能的 OpenScreen 应用数据根目录"""
@@ -196,9 +199,10 @@ def call_llm_api(
     api_config: dict,
     max_tokens: int = 2048,
     timeout: int = 40,
-    temperature: float = 0.4
+    temperature: float = 0.4,
+    images_b64: list = None
 ) -> tuple:
-    """调用用户配置的大模型 API (兼容 OpenAI / DeepSeek / 智谱 GLM 等标准接口)"""
+    """调用用户配置的大模型 API (兼容 OpenAI / DeepSeek / 智谱 GLM 等标准接口，V3.6 支持多模态 Vision 图像输入)"""
     if not isinstance(api_config, dict):
         api_config = {}
     raw_url = str(api_config.get("apiUrl") or "https://api.deepseek.com/v1")
@@ -216,11 +220,22 @@ def call_llm_api(
         "Accept": "application/json"
     }
 
+    if images_b64:
+        user_content = [{"type": "text", "text": prompt}]
+        for b64 in images_b64:
+            if b64:
+                user_content.append({
+                    "type": "image_url",
+                    "image_url": {"url": f"data:image/jpeg;base64,{b64}", "detail": "high"}
+                })
+    else:
+        user_content = prompt
+
     payload = {
         "model": model,
         "messages": [
             {"role": "system", "content": system_prompt},
-            {"role": "user", "content": prompt}
+            {"role": "user", "content": user_content}
         ],
         "temperature": temperature,
         "max_tokens": max_tokens
@@ -386,81 +401,369 @@ def smart_offline_distribute(text: str, num_phases: int = 4) -> list:
 
     return result
 
-def adapt_script_to_duration(user_summary: str, duration_sec: float, video_path: Path = None, api_config: dict = None) -> dict:
+def _count_spoken_units(text: str, voice_lang: str = "zh") -> int:
+    """统计朗读计量单位：英文按单词数，中文按去空白字数"""
+    s = str(text or "").strip()
+    if not s:
+        return 0
+    if voice_lang == "en":
+        return len(re.findall(r"[A-Za-z0-9]+(?:['’-][A-Za-z0-9]+)*", s))
+    return len(re.sub(r"\s+", "", s))
+
+
+def extract_phase_contact_sheets(
+    video_path: Path,
+    phases: list,
+    batch_size: int = 6,
+    total_duration: float = 0.0
+) -> list:
     """
-    核心入口：根据用户真实总结的操作步骤，严卡视频时长与运镜节拍进行深度拟合与润色
-    返回字典: {"script": str, "source": "llm"|"rule", "phases": list, "paragraphs": list, "message": str}
+    【V3.6 视觉看图逐镜抽帧引擎】
+    按每个分镜时间窗提取代表画面帧，拼成带清晰 P1 [0.0s-12.5s] 编号角标的缩略网格图（JPEG Base64）。
+    每张网格图承载最多 batch_size (默认 6) 个分镜，兼顾多模态识图清晰度 (640x360/镜) 与 Token/耗时开销。
+    返回: [{"phases": [...], "sheet_b64": str|None}, ...]
+    """
+    if not phases:
+        return []
+    batches = [phases[i:i + batch_size] for i in range(0, len(phases), batch_size)]
+    vp = Path(video_path) if video_path else None
+    if not vp or not vp.exists() or not shutil.which("ffmpeg"):
+        return [{"phases": b, "sheet_b64": None} for b in batches]
+
+    dur = max(1.0, safe_duration(total_duration, get_file_duration(vp) or 60.0))
+    tmp_dir = Path(tempfile.mkdtemp(prefix="openscreen_vision_"))
+    results = []
+    try:
+        # 先抽取所有分镜关键帧
+        frame_map = {}
+        for p in phases:
+            p_idx = int(p.get("index", 1))
+            st = max(0.0, float(p.get("start", 0.0)))
+            ed = max(st + 0.5, float(p.get("end", st + 3.0)))
+            p_dur = ed - st
+            sample_t = min(max(0.2, st + min(1.8, p_dur * 0.42)), max(0.2, dur - 0.25))
+            fp = tmp_dir / f"p{p_idx:03d}.jpg"
+            try:
+                subprocess.run(
+                    [
+                        "ffmpeg", "-y", "-ss", f"{sample_t:.2f}", "-i", str(vp),
+                        "-frames:v", "1", "-vf", "scale=640:-2", "-q:v", "5", str(fp)
+                    ],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=10
+                )
+                if fp.exists() and fp.stat().st_size > 100:
+                    frame_map[p_idx] = fp
+            except Exception:
+                continue
+
+        # 逐批拼装带编号的网格图
+        for b_idx, batch in enumerate(batches):
+            valid_items = [(p, frame_map[int(p["index"])]) for p in batch if int(p["index"]) in frame_map]
+            if not valid_items:
+                results.append({"phases": batch, "sheet_b64": None})
+                continue
+
+            sheet_path = tmp_dir / f"sheet_{b_idx}.jpg"
+            b64_str = None
+            try:
+                from PIL import Image, ImageDraw
+                n = len(valid_items)
+                cols = 2 if n >= 2 else 1
+                rows = (n + cols - 1) // cols
+                tw, th = 640, 360
+                sheet = Image.new("RGB", (cols * tw, rows * th), (15, 18, 24))
+                draw = ImageDraw.Draw(sheet)
+                for idx_i, (p, fp) in enumerate(valid_items):
+                    im = Image.open(fp).convert("RGB")
+                    # 等比缩放并居中贴合 640x360，保留完整画面内容
+                    im.thumbnail((tw, th), Image.LANCZOS)
+                    ox = (idx_i % cols) * tw + (tw - im.width) // 2
+                    oy = (idx_i // cols) * th + (th - im.height) // 2
+                    sheet.paste(im, (ox, oy))
+                    bx = (idx_i % cols) * tw
+                    by = (idx_i // cols) * th
+                    label = f"P{p['index']} [{p['start']}s-{p['end']}s]"
+                    draw.rectangle([bx + 8, by + 8, bx + 225, by + 34], fill=(15, 23, 42))
+                    draw.rectangle([bx, by, bx + tw - 1, by + th - 1], outline=(59, 130, 246), width=2)
+                    draw.text((bx + 16, by + 15), label, fill=(248, 250, 252))
+                sheet.save(str(sheet_path), format="JPEG", quality=78)
+                b64_str = base64.b64encode(sheet_path.read_bytes()).decode("ascii")
+            except ImportError:
+                # 无 Pillow 时退化为 FFmpeg tile 拼图
+                try:
+                    n = len(valid_items)
+                    cols = 2 if n >= 2 else 1
+                    rows = (n + cols - 1) // cols
+                    seq_dir = tmp_dir / f"seq_{b_idx}"
+                    seq_dir.mkdir(exist_ok=True)
+                    for s_i, (_, fp) in enumerate(valid_items, 1):
+                        shutil.copyfile(fp, seq_dir / f"f_{s_i:03d}.jpg")
+                    subprocess.run(
+                        [
+                            "ffmpeg", "-y", "-i", str(seq_dir / "f_%03d.jpg"),
+                            "-vf", f"scale=640:360:force_original_aspect_ratio=decrease,pad=640:360:(ow-iw)/2:(oh-ih)/2,tile={cols}x{rows}",
+                            "-frames:v", "1", "-q:v", "4", str(sheet_path)
+                        ],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15, check=True
+                    )
+                    if sheet_path.exists():
+                        b64_str = base64.b64encode(sheet_path.read_bytes()).decode("ascii")
+                except Exception:
+                    b64_str = None
+            except Exception:
+                b64_str = None
+
+            results.append({"phases": batch, "sheet_b64": b64_str})
+        return results
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def adapt_script_to_duration(
+    user_summary: str,
+    duration_sec: float,
+    video_path: Path = None,
+    api_config: dict = None,
+    phases: list = None,
+    rate_pct: int = 0,
+    voice_lang: str = "zh"
+) -> dict:
+    """
+    【V3.6 看图多模态逐镜拟合 + 结构化 JSON 精准卡点引擎】
+    核心升级：
+      1. 优先复用前端已解析/手工微调的分镜列表；若未传入，则完整传入 video_path 启用视觉切换检测补锚点。
+      2. 自动按分镜抽帧拼成带 P1/P2 编号的网格图发给多模态大模型，先看清每镜界面再结合操作要点逐镜写词；
+         若用户模型不支持识图，自动无感降级为纯文本结构化 JSON 拟合，绝不报错中断。
+      3. 长视频自动按每批 6 镜分批生成（带上下文衔接），彻底消除 max_tokens 截断与少写一段导致全篇打乱的问题。
+      4. 严格按当前音色语种（中/英）与语速滑块计算每镜字数/词数硬红线，超长段落自动执行定向精简。
     """
     dur = max(5.0, safe_duration(duration_sec, 42.5))
-    target_chars = int(dur * CHARS_PER_SECOND)
-    safe_chars = max(20, int(dur * 3.8))
+    is_en = str(voice_lang or "zh").lower().startswith("en")
+    try:
+        r_pct = max(-30, min(50, int(rate_pct or 0)))
+    except Exception:
+        r_pct = 0
+    speed_mult = 1.0 + (r_pct / 100.0)
+    unit_per_sec = (WORDS_PER_SECOND if is_en else CHARS_PER_SECOND) * speed_mult
+    unit_name = "词" if is_en else "字"
+
+    target_chars = int(round(dur * unit_per_sec))
     clean_text = str(user_summary or "").strip()
     if not clean_text:
         return {"script": "", "source": "none", "phases": [], "paragraphs": [], "message": "输入内容为空"}
 
-    # 提取与当前视频关联的 OpenScreen 运镜节拍与分镜阶段
-    beats = extract_openscreen_beats(video_path) if video_path else []
-    phases = analyze_telemetry_phases(beats, dur)
+    # 1. 优先采用前端当前分镜（保留手工改过的秒数与视觉补锚点），否则用完整 video_path 重新分析
+    norm_phases = []
+    if isinstance(phases, list) and len(phases) > 0:
+        for idx, p in enumerate(phases):
+            if not isinstance(p, dict):
+                continue
+            st = round(max(0.0, float(p.get("start", 0.0))), 1)
+            ed = round(max(st + 0.5, float(p.get("end", st + 3.0))), 1)
+            p_dur = round(ed - st, 1)
+            norm_phases.append({
+                "index": idx + 1,
+                "start": st,
+                "end": ed,
+                "duration": p_dur,
+                "type": p.get("type", "action"),
+                "label": p.get("label", "操作分镜"),
+                "hint": p.get("hint", "结合当前画面讲解核心操作"),
+                "char_budget": max(4, int(round(p_dur * unit_per_sec * 0.90))),
+                "max_budget": max(5, int(round(p_dur * unit_per_sec * 1.04)))
+            })
+    if not norm_phases:
+        beats = extract_openscreen_beats(video_path) if video_path else []
+        raw_phases = analyze_telemetry_phases(beats, dur, video_path=video_path)
+        for idx, p in enumerate(raw_phases):
+            p_dur = max(0.5, float(p.get("duration", float(p.get("end", 3.0)) - float(p.get("start", 0.0)))))
+            p_copy = dict(p)
+            p_copy["index"] = idx + 1
+            p_copy["char_budget"] = max(4, int(round(p_dur * unit_per_sec * 0.90)))
+            p_copy["max_budget"] = max(5, int(round(p_dur * unit_per_sec * 1.04)))
+            norm_phases.append(p_copy)
+
+    phases = norm_phases
 
     # 加载已保存的大模型配置
     cfg = api_config if isinstance(api_config, dict) else load_llm_config()
 
-    # 1. 如果已配置大模型 API Key，执行真正的大模型深度润色（音画分镜联动）
+    # 2. 如果已配置大模型 API Key，执行多模态看图 / 结构化 JSON 分批拟合
     if cfg and cfg.get("apiKey") and str(cfg.get("apiKey")).strip():
-        sys_dir = cfg.get("systemPrompt", "你是一名资深的软件教程解说导演。请根据用户提供的系统真实操作记录，将其润色为一段口语自然、清晰易懂、节奏舒适的教程旁白解说词。")
-        style_dir = cfg.get("stylePrompt", "要求：\n1. 语言风格：口语自然、清晰易懂，杜绝机械播音腔与大而无当的公文套话；\n2. 事实边界：100% 严格依照用户给定的真实操作，绝不脑补或虚构未提及的菜单与功能；\n3. 步骤结构：开场简短引入 -> 步骤自然衔接 -> 操作结果收尾。")
+        sys_dir = cfg.get("systemPrompt", "你是一名资深的软件教程解说导演。请根据视频画面与用户提供的系统真实操作记录，编写口语自然、清晰易懂、严卡时间节奏的教程旁白解说词。")
+        style_dir = cfg.get("stylePrompt", "要求：\n1. 口语自然、像同事在身边指引讲解，严禁官话套话与机械播音腔；\n2. 100% 严格依照真实画面与操作要点，绝不脑补虚构菜单；\n3. 话说到哪画面就在哪，严禁抢跑剧透后续镜头的操作。")
 
-        phase_lines = []
-        for p in phases:
-            phase_lines.append(
-                f"- 第 {p['index']} 段 [{p['start']}s ~ {p['end']}s]（{p['label']}，参考约 {p['char_budget']} 字左右）：{p['hint']}"
+        lang_directive = (
+            "Output ALL narration in natural, clear, conversational English suitable for a SaaS software tutorial (no Chinese characters). Respect exact word-count budgets."
+            if is_en else
+            "所有解说词必须使用自然流畅的简体中文口语（产品英文缩写如 ASC/API/SaaS 等保持原样），严控每镜字数红线。"
+        )
+
+        # 抽帧生成看图网格批次（每批最多 6 镜；<= 8 镜则单批一次完成）
+        batch_size = 8 if len(phases) <= 8 else 6
+        contact_batches = extract_phase_contact_sheets(video_path, phases, batch_size=batch_size, total_duration=dur)
+
+        vision_enabled = any(b.get("sheet_b64") for b in contact_batches)
+        vision_actually_used = False
+        generated_map = {}
+        last_err = ""
+        prev_context_lines = []
+
+        for b_i, batch_obj in enumerate(contact_batches):
+            b_phases = batch_obj["phases"]
+            sheet_b64 = batch_obj.get("sheet_b64") if vision_enabled else None
+
+            phase_spec_lines = []
+            for p in b_phases:
+                phase_spec_lines.append(
+                    f'- "{p["index"]}": [{p["start"]}s ~ {p["end"]}s] 时长 {p["duration"]}s｜{p["label"]}｜'
+                    f'建议 {p["char_budget"]} {unit_name}（硬上限 ≤ {p["max_budget"]} {unit_name}）'
+                )
+            phase_spec_text = "\n".join(phase_spec_lines)
+
+            all_outline = "、".join(f'P{p["index"]}({p["start"]}~{p["end"]}s)' for p in phases)
+            prev_ctx = (
+                "\n【前文已写完的最后两镜（请自然衔接，不要重复前文讲过的内容）】：\n"
+                + "\n".join(prev_context_lines[-2:]) + "\n"
+            ) if prev_context_lines else ""
+
+            vision_instruction = (
+                "\n【视觉看图硬规范】：\n"
+                "附图按从左到右、从上到下排列了本批次每个分镜的真实录屏截图（左上角蓝框标有 P编号 与秒数区间）。\n"
+                "请逐一看清每张图里当前打开的页面、弹窗标题、输入框或高亮按钮，再把用户操作要点精准对号入座到对应 P编号！\n"
+                "如果某个操作发生在 P4 的截图里，绝对不要提前在 P2/P3 说出来！\n"
+            ) if sheet_b64 else ""
+
+            full_sys_prompt = (
+                f"{sys_dir}\n\n{style_dir}\n\n"
+                f"【语言与节奏硬指标】：\n"
+                f"1. {lang_directive}\n"
+                f"2. 全片总时长 {round(dur, 1)}s，共 {len(phases)} 镜（全片结构：{all_outline}）。当前正在生成第 {b_i + 1}/{len(contact_batches)} 批。\n"
+                f"3. 严卡字数红线：每一镜台词必须落在建议{unit_name}数附近，**绝对不得超过硬上限**，确保配音能在该镜头结束前自然念完，不抢跑、不挤压下一镜。\n"
+                f"4. 语义完整闭合：每镜结尾必须是一句自然完整的话（带规范句末标点），禁止半截截断。\n"
+                f"5. 严格 JSON 输出：必须且仅输出一个合法 JSON 对象，Key 为分镜编号字符串（如 \"{b_phases[0]['index']}\"），Value 为该镜纯解说词正文；不要输出任何 Markdown 解释、前缀、编号或时间戳。"
+                f"{vision_instruction}"
             )
-        phase_guidance = "\n".join(phase_lines)
 
-        full_sys_prompt = (
-            f"{sys_dir}\n\n"
-            f"{style_dir}\n\n"
-            f"【视频分镜与时间轴规划】：\n"
-            f"当前录屏物理总时长为 {round(dur, 1)} 秒，共划分为 {len(phases)} 个运镜分镜阶段：\n"
-            f"{phase_guidance}\n\n"
-            f"【输出规范】：\n"
-            f"1. 必须输出且仅输出 {len(phases)} 个自然段落，每个自然段严格按顺序对应上方的一个分镜阶段。\n"
-            f"2. 保持日常口语表达，有头有尾、语义完整闭环，严禁截断。\n"
-            f"3. 节奏拟合：参考字数仅供朗读节奏参考，按自然语感流畅表达即可，无需逐字机械计数计算。\n"
-            f"4. 格式纯净：段落之间用空行隔开；直接输出纯解说词正文，严禁输出任何 Markdown 标题、时间戳或前言说明。"
-        )
+            user_prompt = (
+                f"用户提供的全片操作要点 / 背景说明：\n"
+                f"--------------------\n"
+                f"{clean_text}\n"
+                f"--------------------\n"
+                f"{prev_ctx}\n"
+                f"请严格针对以下 {len(b_phases)} 个分镜（编号 {b_phases[0]['index']} ~ {b_phases[-1]['index']}），"
+                f"输出严格一一对应的 JSON 对象：\n"
+                f"{phase_spec_text}"
+            )
 
-        user_prompt = (
-            f"用户录制的真实系统操作步骤如下：\n"
-            f"--------------------\n"
-            f"{clean_text}\n"
-            f"--------------------\n"
-            f"请严格按照上方的 {len(phases)} 个分镜阶段，将上述真实操作润色为 {len(phases)} 段口语解说词："
-        )
+            raw_res, err_msg = call_llm_api(
+                user_prompt,
+                full_sys_prompt,
+                cfg,
+                max_tokens=4096,
+                timeout=75,
+                temperature=0.35,
+                images_b64=[sheet_b64] if sheet_b64 else None
+            )
 
-        llm_res, err_msg = call_llm_api(user_prompt, full_sys_prompt, cfg)
-        if llm_res:
-            clean_paras = clean_llm_script_output(llm_res)
-            if not clean_paras:
-                clean_paras = smart_offline_distribute(clean_text, len(phases))
-            elif len(clean_paras) != len(phases):
-                clean_paras = smart_offline_distribute("\n\n".join(clean_paras), len(phases))
+            # 如果模型不支持图片输入或识图报错，自动降级为纯文本重试当前批次与后续批次
+            if not raw_res and sheet_b64:
+                vision_enabled = False
+                full_sys_text = full_sys_prompt.replace(vision_instruction, "")
+                raw_res, err_msg = call_llm_api(
+                    user_prompt,
+                    full_sys_text,
+                    cfg,
+                    max_tokens=4096,
+                    timeout=75,
+                    temperature=0.35,
+                    images_b64=None
+                )
+            elif raw_res and sheet_b64:
+                vision_actually_used = True
 
+            if raw_res:
+                parsed = _extract_json_dict(raw_res)
+                if not parsed:
+                    # 兼容极少数未输出 JSON 但按段落输出的模型响应
+                    fallback_lines = clean_llm_script_output(raw_res)
+                    for p_obj, ln in zip(b_phases, fallback_lines):
+                        parsed[str(p_obj["index"])] = ln
+                for p_obj in b_phases:
+                    k = str(p_obj["index"])
+                    val = str(parsed.get(k) or "").strip()
+                    if val:
+                        # 清除可能误带的 P1: / 第1段：前缀
+                        val = re.sub(r"^(第[一二三四五六七八九十\d]+[段镜幕]|分镜\s*\d+|P\d+)[\s·:：、.-]+", "", val, flags=re.IGNORECASE).strip()
+                        generated_map[k] = val
+                        prev_context_lines.append(f'P{k} [{p_obj["start"]}~{p_obj["end"]}s]: {val}')
+            else:
+                last_err = err_msg or "大模型调用失败"
+
+        # 补漏检查：若有零星分镜漏生成，定向单次补齐（绝不破坏已生成的分镜）
+        missing_phases = [p for p in phases if not generated_map.get(str(p["index"]))]
+        if generated_map and missing_phases and len(missing_phases) <= 8:
+            miss_lines = "\n".join(
+                f'- "{p["index"]}": [{p["start"]}s ~ {p["end"]}s] {p["label"]}（建议 {p["char_budget"]} {unit_name}，硬上限 ≤ {p["max_budget"]} {unit_name}）'
+                for p in missing_phases
+            )
+            miss_prompt = (
+                f"基于以下操作要点，请仅补齐缺失的 {len(missing_phases)} 个分镜解说词，严格返回 JSON 对象：\n"
+                f"操作要点：{clean_text}\n\n待补齐分镜：\n{miss_lines}"
+            )
+            m_res, _ = call_llm_api(
+                miss_prompt,
+                f"{sys_dir}\n{lang_directive}\n仅输出合法 JSON 对象，Key 为分镜编号字符串，Value 为纯解说词。",
+                cfg, max_tokens=2048, timeout=50, temperature=0.3
+            )
+            if m_res:
+                for k, v in _extract_json_dict(m_res).items():
+                    if v and not generated_map.get(k):
+                        generated_map[k] = v.strip()
+
+        # 单镜超长红线自动精简：若有分镜明显超出硬上限（> 1.22x），做一次定向压缩
+        if generated_map:
+            over_items = {}
+            for p in phases:
+                k = str(p["index"])
+                txt = generated_map.get(k, "")
+                cnt = _count_spoken_units(txt, "en" if is_en else "zh")
+                if txt and cnt > max(p["max_budget"] + (3 if is_en else 6), int(p["max_budget"] * 1.22)):
+                    over_items[k] = {"text": txt, "max_budget": p["max_budget"], "duration": p["duration"]}
+            if over_items:
+                tight_lines = "\n".join(
+                    f'- "{k}" (时长 {info["duration"]}s，必须压到 ≤ {info["max_budget"]} {unit_name}): {info["text"]}'
+                    for k, info in over_items.items()
+                )
+                tight_res, _ = call_llm_api(
+                    f"以下 {len(over_items)} 段解说词超过对应镜头的物理时长，请保留核心操作信息并精简到硬上限以内，返回 JSON 对象：\n{tight_lines}",
+                    f"你是教程台词精简专家。{lang_directive}\n仅输出合法 JSON 对象，Key 保持原编号，Value 为精简后的自然口语句子。",
+                    cfg, max_tokens=3072, timeout=55, temperature=0.2
+                )
+                if tight_res:
+                    for k, v in _extract_json_dict(tight_res).items():
+                        if k in over_items and v.strip():
+                            generated_map[k] = v.strip()
+
+        if generated_map:
+            # 极少数仍缺失的分镜用离线片段兜底，绝不影响已对齐的分镜
+            offline_backup = smart_offline_distribute(clean_text, len(phases))
             final_paras = []
-            for p_text in clean_paras:
-                p_text = p_text.strip()
-                # 确保每段结尾标点规范闭合，绝无半句或截断
-                if not re.search(r'[。！？]$', p_text):
-                    p_text = re.sub(r'[，,；;、\s]+$', '', p_text) + '。'
-                final_paras.append(p_text)
-            cleaned_script = "\n\n".join(final_paras)
-
-            # 计算分镜段落统计信息
-            paragraphs_stats = []
-            split_paras = [p.strip() for p in cleaned_script.split('\n') if p.strip()]
             for idx, ph in enumerate(phases):
-                p_text = split_paras[idx] if idx < len(split_paras) else ""
-                c_len = len(re.sub(r'\s+', '', p_text))
+                k = str(ph["index"])
+                p_text = (generated_map.get(k) or (offline_backup[idx] if idx < len(offline_backup) else "")).strip()
+                if p_text and not re.search(r'[。！？.!?]$', p_text):
+                    p_text = re.sub(r'[，,；;、\s]+$', '', p_text) + ('.' if is_en else '。')
+                final_paras.append(p_text)
+
+            cleaned_script = "\n\n".join(final_paras)
+            paragraphs_stats = []
+            for idx, ph in enumerate(phases):
+                p_text = final_paras[idx] if idx < len(final_paras) else ""
+                c_len = _count_spoken_units(p_text, "en" if is_en else "zh")
+                tol = 4 if is_en else 8
                 paragraphs_stats.append({
                     "index": ph["index"],
                     "start": ph["start"],
@@ -469,26 +772,27 @@ def adapt_script_to_duration(user_summary: str, duration_sec: float, video_path:
                     "text": p_text,
                     "char_count": c_len,
                     "target_chars": ph["char_budget"],
-                    "status": "fit" if abs(c_len - ph["char_budget"]) <= 8 else ("over" if c_len > ph["char_budget"] else "under")
+                    "status": "fit" if abs(c_len - ph["char_budget"]) <= tol else ("over" if c_len > ph["max_budget"] else "under")
                 })
 
-            total_chars = sum(p["char_count"] for p in paragraphs_stats)
-            msg = f"✓ 已由 {cfg.get('model', '大模型')} 依照 {len(phases)} 处运镜分镜完成深度润色 (共 {total_chars} 字，节奏贴合视频)"
+            total_units = sum(p["char_count"] for p in paragraphs_stats)
+            mode_tag = "👁️ 视觉看图逐镜拟合" if vision_actually_used else "📝 文本结构化逐镜拟合"
+            msg = f"✓ {mode_tag}完成（{cfg.get('model', '大模型')} · {len(phases)} 镜对齐 · 共 {total_units} {unit_name}）"
             return {
                 "script": cleaned_script,
                 "source": "llm",
+                "vision_used": vision_actually_used,
                 "phases": phases,
                 "paragraphs": paragraphs_stats,
                 "message": msg
             }
         else:
-            # 大模型调用未成功，降级并提示用户真实原因
             fallback_text = run_local_engine(clean_text, target_chars, dur, phases)
-            split_paras = [p.strip() for p in fallback_text.split('\n') if p.strip()]
+            split_paras = [p.strip() for p in re.split(r'\n\s*\n', fallback_text) if p.strip()]
             paragraphs_stats = []
             for idx, ph in enumerate(phases):
                 p_text = split_paras[idx] if idx < len(split_paras) else ""
-                c_len = len(re.sub(r'\s+', '', p_text))
+                c_len = _count_spoken_units(p_text, "en" if is_en else "zh")
                 paragraphs_stats.append({
                     "index": ph["index"],
                     "start": ph["start"],
@@ -502,18 +806,19 @@ def adapt_script_to_duration(user_summary: str, duration_sec: float, video_path:
             return {
                 "script": fallback_text,
                 "source": "rule_fallback",
+                "vision_used": False,
                 "phases": phases,
                 "paragraphs": paragraphs_stats,
-                "message": f"⚠️ 大模型调用未成功 ({err_msg})，已按真实文意自适应对齐分镜"
+                "message": f"⚠️ 大模型调用未成功 ({last_err})，已按真实文意自适应对齐分镜"
             }
 
-    # 2. 未配置大模型，使用本地轻量自适应拟合引擎
+    # 3. 未配置大模型，使用本地轻量自适应拟合引擎
     rule_text = run_local_engine(clean_text, target_chars, dur, phases)
-    split_paras = [p.strip() for p in rule_text.split('\n') if p.strip()]
+    split_paras = [p.strip() for p in re.split(r'\n\s*\n', rule_text) if p.strip()]
     paragraphs_stats = []
     for idx, ph in enumerate(phases):
         p_text = split_paras[idx] if idx < len(split_paras) else ""
-        c_len = len(re.sub(r'\s+', '', p_text))
+        c_len = _count_spoken_units(p_text, "en" if is_en else "zh")
         paragraphs_stats.append({
             "index": ph["index"],
             "start": ph["start"],
@@ -527,9 +832,10 @@ def adapt_script_to_duration(user_summary: str, duration_sec: float, video_path:
     return {
         "script": rule_text,
         "source": "rule",
+        "vision_used": False,
         "phases": phases,
         "paragraphs": paragraphs_stats,
-        "message": f"提示：当前使用本地分镜自适应引擎（已联动 {len(phases)} 个分镜）。如需大模型生动润色，可点击右上方【🤖 大模型与提示词配置】。"
+        "message": f"提示：当前使用本地分镜自适应引擎（已联动 {len(phases)} 个分镜）。配置多模态大模型 API Key 后即可启用「看图精准卡点拟合」。"
     }
 
 def run_local_engine(clean_text: str, target_chars: int, dur: float, phases: list = None) -> str:
@@ -2013,41 +2319,77 @@ def _escape_ass_text(text: str) -> str:
     t = str(text or "").replace("\\", "/").replace("{", "(").replace("}", ")")
     return re.sub(r'\s+', ' ', t).strip()
 
+def compute_dock_height(video_h: int, is_bilingual: bool = True) -> int:
+    """【V3.6 瘦身独立字幕槽高度计算】1080p 下双语精确 96px (-37%)，单语精确 64px (-44%)，保证为偶数像素"""
+    vh = max(240, int(video_h or 1080))
+    ratio = 0.089 if is_bilingual else 0.060
+    min_h = 76 if is_bilingual else 56
+    return max(min_h, int(round((vh * ratio) / 2.0)) * 2)
+
+
 def build_bilingual_ass(
     bilingual_items: list,
     font_name: str,
     font_size: float = 10.5,
     margin_v: int = 18,
-    dock_mode: bool = False
+    dock_mode: bool = False,
+    video_w: int = 0,
+    video_h: int = 0,
+    dock_h: int = 0
 ) -> str:
     """
-    构建电影级双语分级排版 ASS 字幕文件：
-    - 使用与 FFmpeg SRT 默认一致的 384x288 虚拟分辨率，保持字号视觉尺度完全一致
-    - 常规模式：清晰纯白 + 细腻深色半透明底框
-    - 【V3.3 底部独立字幕槽模式 (dock_mode=True)】：去除多余灰底盒，在视频下方专属深空灰字幕带内纯净居中排布，100% 零遮挡操作画面
+    构建电影级单/双语分级排版 ASS 字幕文件：
+    - 常规覆盖模式：清晰纯白 + 细腻深色半透明底框（384x288 虚拟分辨率，与 FFmpeg 默认 SRT 尺度一致）
+    - 【V3.6 96px 瘦身独立字幕槽模式 (dock_mode=True)】：
+      当提供真实 video_w / video_h / dock_h 时，启用 1:1 真实像素坐标系 + 垂直绝对居中 (\\an5\\pos)，
+      无论 1 行单语、2 行双语还是极端 3 行折行长句，均稳稳居于黑条正中，零遮挡、不越界、上下不空旷。
     """
     raw_fs = max(7.0, float(font_size or 10.5))
-    main_fs = round(min(9.4, raw_fs * 0.88), 1) if dock_mode else raw_fs
-    sub_fs = round(max(6.2, main_fs * 0.80), 1)
     safe_font = str(font_name or "PingFang SC").replace(",", " ")
-    safe_margin_v = 7 if dock_mode else max(10, int(margin_v or 18))
 
-    if dock_mode:
+    use_real_px_dock = bool(dock_mode and video_w > 0 and video_h > 0 and dock_h > 0)
+    if use_real_px_dock:
+        total_h = int(video_h) + int(dock_h)
+        cx = int(video_w) // 2
+        cy = int(video_h) + int(dock_h) // 2
+        scale = float(video_h) / 1080.0
+        fs_ratio = max(0.85, min(1.14, raw_fs / 10.5))
+        has_any_secondary = any(str(it.get("secondary") or "").strip() for it in bilingual_items)
+        if has_any_secondary:
+            main_fs = max(18, int(round(31 * scale * fs_ratio)))
+            sub_fs = max(15, int(round(26 * scale * fs_ratio)))
+        else:
+            main_fs = max(20, int(round(32 * scale * fs_ratio)))
+            sub_fs = max(16, int(round(26 * scale * fs_ratio)))
+        margin_lr = max(24, int(round(int(video_w) * 0.025)))
+        play_res_x = int(video_w)
+        play_res_y = total_h
         style_line = (
             f"Style: Default,{safe_font},{main_fs},&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,"
-            f"0,0,0,0,100,100,0,0,1,0.3,0.6,2,16,16,{safe_margin_v},1\n\n"
+            f"0,0,0,0,100,100,0,0,1,0.6,1.2,5,{margin_lr},{margin_lr},0,1\n\n"
         )
     else:
-        style_line = (
-            f"Style: Default,{safe_font},{main_fs},&H00FFFFFF,&H00FFFFFF,&HFF000000,&H75000000,"
-            f"0,0,0,0,100,100,0,0,4,0,2.2,2,14,14,{safe_margin_v},1\n\n"
-        )
+        play_res_x = 384
+        play_res_y = 288
+        main_fs = round(min(9.4, raw_fs * 0.88), 1) if dock_mode else raw_fs
+        sub_fs = round(max(6.2, main_fs * 0.80), 1)
+        safe_margin_v = 5 if dock_mode else max(10, int(margin_v or 18))
+        if dock_mode:
+            style_line = (
+                f"Style: Default,{safe_font},{main_fs},&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,"
+                f"0,0,0,0,100,100,0,0,1,0.3,0.6,2,16,16,{safe_margin_v},1\n\n"
+            )
+        else:
+            style_line = (
+                f"Style: Default,{safe_font},{main_fs},&H00FFFFFF,&H00FFFFFF,&HFF000000,&H75000000,"
+                f"0,0,0,0,100,100,0,0,4,0,2.2,2,14,14,{safe_margin_v},1\n\n"
+            )
 
     header = (
         "[Script Info]\n"
         "ScriptType: v4.00+\n"
-        "PlayResX: 384\n"
-        "PlayResY: 288\n"
+        f"PlayResX: {play_res_x}\n"
+        f"PlayResY: {play_res_y}\n"
         "WrapStyle: 0\n"
         "ScaledBorderAndShadow: yes\n\n"
         "[V4+ Styles]\n"
@@ -2060,6 +2402,7 @@ def build_bilingual_ass(
     )
 
     events = []
+    pos_prefix = f"{{\\an5\\pos({cx},{cy})}}" if use_real_px_dock else ""
     for item in bilingual_items:
         time_range = str(item.get("time") or "")
         if "-->" not in time_range:
@@ -2073,10 +2416,10 @@ def build_bilingual_ass(
             continue
 
         if secondary:
-            # 副行缩小至 78% 并采用柔和浅银蓝（ASS BGR: &H00EDE4D8&）
-            line_text = f"{primary}\\N{{\\fs{sub_fs}\\c&H00EDE4D8&}}{secondary}"
+            # 副行采用柔和浅银蓝（ASS BGR: &H00EDE4D8&）
+            line_text = f"{pos_prefix}{primary}\\N{{\\fs{sub_fs}\\c&H00EDE4D8&}}{secondary}"
         else:
-            line_text = primary
+            line_text = f"{pos_prefix}{primary}"
         events.append(f"Dialogue: 0,{start_ass},{end_ass},Default,,0,0,0,,{line_text}")
 
     return header + "\n".join(events) + "\n"

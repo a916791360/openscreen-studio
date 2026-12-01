@@ -41,12 +41,15 @@ from ai_script_generator import (
     compress_text_to_target,
     translate_srt_bilingual,
     build_bilingual_ass,
+    compute_dock_height,
+    parse_srt_blocks,
     align_tts_to_phases,
     generate_sync_check_grid,
     get_file_duration,
     get_openscreen_recordings_dir,
     safe_duration,
-    CHARS_PER_SECOND
+    CHARS_PER_SECOND,
+    WORDS_PER_SECOND
 )
 from pronunciation_dict import (
     load_custom_pronunciation_rules,
@@ -116,13 +119,15 @@ def get_all_voices():
             pass
 
     DEFAULT_VOICES = [
-        {"id": "xiaoxiao", "name": "晓晓", "role": "知性亲和女声", "tag": "SaaS / 功能演示", "voice_id": "zh-CN-XiaoxiaoNeural"},
-        {"id": "yunxi", "name": "云希", "role": "阳光活力男声", "tag": "技术架构 / 新特性", "voice_id": "zh-CN-YunxiNeural"},
-        {"id": "yunjian", "name": "云健", "role": "沉稳专业男声", "tag": "业务规范 / 培训", "voice_id": "zh-CN-YunjianNeural"},
-        {"id": "xiaoyi", "name": "晓伊", "role": "温柔讲解女声", "tag": "操作指引 / 客服", "voice_id": "zh-CN-XiaoyiNeural"},
-        {"id": "yunxia", "name": "云夏", "role": "清亮青年男声", "tag": "敏捷快闪 / 提纲", "voice_id": "zh-CN-YunxiaNeural"},
-        {"id": "liaoning", "name": "小北", "role": "方言老妹儿", "tag": "轻松解说", "voice_id": "zh-CN-liaoning-XiaobeiNeural"},
-        {"id": "shaanxi", "name": "小妮", "role": "陕西特色方言", "tag": "特色讲解", "voice_id": "zh-CN-shaanxi-XiaoniNeural"},
+        {"id": "xiaoxiao", "name": "晓晓", "role": "知性亲和女声", "tag": "SaaS / 功能演示", "voice_id": "zh-CN-XiaoxiaoNeural", "lang": "zh"},
+        {"id": "yunxi", "name": "云希", "role": "阳光活力男声", "tag": "技术架构 / 新特性", "voice_id": "zh-CN-YunxiNeural", "lang": "zh"},
+        {"id": "yunjian", "name": "云健", "role": "沉稳专业男声", "tag": "业务规范 / 培训", "voice_id": "zh-CN-YunjianNeural", "lang": "zh"},
+        {"id": "xiaoyi", "name": "晓伊", "role": "温柔讲解女声", "tag": "操作指引 / 客服", "voice_id": "zh-CN-XiaoyiNeural", "lang": "zh"},
+        {"id": "yunxia", "name": "云夏", "role": "清亮青年男声", "tag": "敏捷快闪 / 提纲", "voice_id": "zh-CN-YunxiaNeural", "lang": "zh"},
+        {"id": "christopher", "name": "Christopher", "role": "美式沉稳男声", "tag": "商务规范 / 企业培训", "voice_id": "en-US-ChristopherNeural", "lang": "en"},
+        {"id": "ryan", "name": "Ryan", "role": "英式专业男声", "tag": "海外演示 / 国际交付", "voice_id": "en-GB-RyanNeural", "lang": "en"},
+        {"id": "ava", "name": "Ava", "role": "美式亲和女声", "tag": "SaaS 教程 / 产品讲解", "voice_id": "en-US-AvaMultilingualNeural", "lang": "en"},
+        {"id": "sonia", "name": "Sonia", "role": "英式知性女声", "tag": "高端解说 / 国际培训", "voice_id": "en-GB-SoniaNeural", "lang": "en"},
     ]
     voices.extend(DEFAULT_VOICES)
     return voices
@@ -405,7 +410,7 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
     <div style="max-width: 1400px; margin: 0 auto; padding: 10px 20px; display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;">
       <div style="display: flex; align-items: center; gap: 10px;">
         <span style="font-weight: 700; font-size: 13px; letter-spacing: 0.5px; color: var(--text-primary);">OPENSCREEN STUDIO</span>
-        <span class="tag mono tag-active" style="font-size: 10px;">V3.5</span>
+        <span class="tag mono tag-active" style="font-size: 10px;">V3.6</span>
         <select id="history-project-select" onchange="loadHistoryProject(this.value)" title="一键回载历史项目快照（还原视频、文案、分镜秒数、打码区间与音色）" style="background: var(--bg-well); border: 1px solid var(--border-default); color: var(--text-primary); border-radius: 6px; padding: 3px 8px; font-size: 11px; max-width: 240px; outline: none; cursor: pointer;">
           <option value="">📂 历史项目回载 (0)</option>
         </select>
@@ -494,14 +499,17 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
 
       <!-- Video Library Drawer -->
       <section class="card" style="padding: 12px 14px;">
-        <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px;">
+        <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px;">
           <span style="font-weight: 600; font-size: 12px; color: var(--text-primary);">录屏媒体库</span>
           <button class="btn btn-sm" onclick="fetchRecordings()">
             <svg class="icon" viewBox="0 0 24 24"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>
             <span>刷新</span>
           </button>
         </div>
-        <div id="media-library-list" style="max-height: 180px; overflow-y: auto; padding-right: 2px;">
+        <div style="font-size: 10.5px; color: var(--text-muted); margin-bottom: 10px;">
+          自动读取下载目录的 OpenScreen 导出成片与已导入视频，点击直接切换载入
+        </div>
+        <div id="media-library-list" style="max-height: 210px; overflow-y: auto; padding-right: 2px;">
           <!-- Dynamically populated -->
         </div>
       </section>
@@ -593,45 +601,40 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
             </div>
             <div style="display: flex; align-items: center; gap: 12px; flex-wrap: wrap;">
               <div style="display: flex; align-items: center; gap: 6px; font-size: 11px; color: var(--text-secondary);">
-                <span>字幕字号:</span>
-                <select id="sub-fontsize-select" style="background: var(--bg-well); border: 1px solid var(--border-default); color: var(--text-primary); border-radius: 4px; padding: 2px 6px; font-size: 11px; outline: none; cursor: pointer;">
+                <span>字幕样式:</span>
+                <select id="sub-fontsize-select" onchange="handleSubtitleModeChange()" style="background: var(--bg-well); border: 1px solid var(--border-default); color: var(--text-primary); border-radius: 4px; padding: 2px 6px; font-size: 11px; outline: none; cursor: pointer;">
                   <option value="9.5">微缩 (9.5pt)</option>
                   <option value="10.5" selected>标准 (10.5pt 推荐)</option>
                   <option value="12">放大 (12.0pt)</option>
+                  <option value="none">不压制字幕 (仅导出 SRT)</option>
                 </select>
               </div>
-              <label style="display: flex; align-items: center; gap: 6px; font-size: 11px; cursor: pointer; user-select: none; color: var(--text-primary);" title="若音频时长超出视频，末尾画面自动静止定格，保证讲解完整播完，绝不截断讲话">
-                <input type="checkbox" id="hold-last-frame-toggle" checked style="accent-color: var(--color-accent);">
-                <span>画面定格保底 (防语音截断)</span>
-              </label>
-              <label style="display: flex; align-items: center; gap: 6px; font-size: 11px; cursor: pointer; user-select: none; color: var(--text-primary);">
-                <input type="checkbox" id="burn-sub-toggle" checked style="accent-color: var(--color-accent);">
-                <span>压制字幕</span>
-              </label>
-              <label style="display: flex; align-items: center; gap: 6px; font-size: 11px; cursor: pointer; user-select: none; color: var(--text-primary);" title="V3.3 零遮挡模式：原画面 100% 不缩放，在视频底部外扩专属深色字幕槽，无论如何运镜放大永不遮挡按钮与弹窗">
-                <input type="checkbox" id="subtitle-dock-toggle" style="accent-color: var(--color-accent);">
-                <span>底部独立字幕槽 (零遮挡)</span>
-              </label>
-              <label style="display: flex; align-items: center; gap: 6px; font-size: 11px; cursor: pointer; user-select: none; color: var(--text-primary);" title="开启后将自动调用已绑定的 AI 大模型，将同步字幕翻译为双语对照字幕">
-                <input type="checkbox" id="bilingual-sub-toggle" onchange="handleBilingualToggle()" style="accent-color: var(--color-accent);">
-                <span>双语字幕</span>
-              </label>
-              <div id="bilingual-options-wrap" style="display: none; align-items: center; gap: 6px; font-size: 11px; color: var(--text-secondary);">
-                <select id="bilingual-lang-select" onchange="saveBilingualPrefs()" title="选择副字幕目标语言" style="background: var(--bg-well); border: 1px solid var(--border-default); color: var(--text-primary); border-radius: 4px; padding: 2px 6px; font-size: 11px; outline: none; cursor: pointer;">
-                  <option value="English">英语 (English)</option>
-                  <option value="Japanese">日语 (日本語)</option>
-                  <option value="Korean">韩语 (한국어)</option>
-                  <option value="Traditional Chinese">繁体中文</option>
-                  <option value="Spanish">西班牙语 (Español)</option>
-                  <option value="French">法语 (Français)</option>
-                  <option value="German">德语 (Deutsch)</option>
-                  <option value="custom">自定义语言...</option>
-                </select>
-                <input type="text" id="bilingual-custom-lang" placeholder="如：泰语 / 印尼语" onchange="saveBilingualPrefs()" style="display: none; width: 108px; background: var(--bg-well); border: 1px solid var(--border-default); color: var(--text-primary); border-radius: 4px; padding: 2px 6px; font-size: 11px; outline: none;">
-                <select id="bilingual-order-select" onchange="saveBilingualPrefs()" title="双语上下排布顺序" style="background: var(--bg-well); border: 1px solid var(--border-default); color: var(--text-primary); border-radius: 4px; padding: 2px 6px; font-size: 11px; outline: none; cursor: pointer;">
-                  <option value="orig_top">上原文 · 下译文</option>
-                  <option value="trans_top">上译文 · 下原文</option>
-                </select>
+              <div id="sub-extra-options-wrap" style="display: flex; align-items: center; gap: 12px; flex-wrap: wrap;">
+                <label style="display: flex; align-items: center; gap: 6px; font-size: 11px; cursor: pointer; user-select: none; color: var(--text-primary);" title="V3.6 零遮挡瘦身模式：原画面 100% 不缩放，底部外扩 96px 居中专属字幕槽，永不遮挡按钮与弹窗">
+                  <input type="checkbox" id="subtitle-dock-toggle" style="accent-color: var(--color-accent);">
+                  <span>底部独立字幕槽 (零遮挡)</span>
+                </label>
+                <label style="display: flex; align-items: center; gap: 6px; font-size: 11px; cursor: pointer; user-select: none; color: var(--text-primary);" title="开启后将自动调用已绑定的 AI 大模型，将同步字幕翻译为双语对照字幕">
+                  <input type="checkbox" id="bilingual-sub-toggle" onchange="handleBilingualToggle()" style="accent-color: var(--color-accent);">
+                  <span>双语字幕</span>
+                </label>
+                <div id="bilingual-options-wrap" style="display: none; align-items: center; gap: 6px; font-size: 11px; color: var(--text-secondary);">
+                  <select id="bilingual-lang-select" onchange="saveBilingualPrefs()" title="选择副字幕目标语言" style="background: var(--bg-well); border: 1px solid var(--border-default); color: var(--text-primary); border-radius: 4px; padding: 2px 6px; font-size: 11px; outline: none; cursor: pointer;">
+                    <option value="English">英语 (English)</option>
+                    <option value="Japanese">日语 (日本語)</option>
+                    <option value="Korean">韩语 (한국어)</option>
+                    <option value="Traditional Chinese">繁体中文</option>
+                    <option value="Spanish">西班牙语 (Español)</option>
+                    <option value="French">法语 (Français)</option>
+                    <option value="German">德语 (Deutsch)</option>
+                    <option value="custom">自定义语言...</option>
+                  </select>
+                  <input type="text" id="bilingual-custom-lang" placeholder="如：泰语 / 印尼语" onchange="saveBilingualPrefs()" style="display: none; width: 108px; background: var(--bg-well); border: 1px solid var(--border-default); color: var(--text-primary); border-radius: 4px; padding: 2px 6px; font-size: 11px; outline: none;">
+                  <select id="bilingual-order-select" onchange="saveBilingualPrefs()" title="双语上下排布顺序" style="background: var(--bg-well); border: 1px solid var(--border-default); color: var(--text-primary); border-radius: 4px; padding: 2px 6px; font-size: 11px; outline: none; cursor: pointer;">
+                    <option value="orig_top">上原文 · 下译文</option>
+                    <option value="trans_top">上译文 · 下原文</option>
+                  </select>
+                </div>
               </div>
             </div>
           </div>
@@ -1505,6 +1508,22 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
       return String(str || '').replace(/[&<>"']/g, s => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[s]));
     }
 
+    function getActiveVoiceObj() {
+      return (voicesList || []).find(v => v.id === activeVoice) || null;
+    }
+
+    function getActiveVoiceLang() {
+      const v = getActiveVoiceObj();
+      return (v && v.lang === 'en') ? 'en' : 'zh';
+    }
+
+    function handleSubtitleModeChange() {
+      const sel = document.getElementById('sub-fontsize-select');
+      const extra = document.getElementById('sub-extra-options-wrap');
+      if (!sel || !extra) return;
+      extra.style.display = (sel.value === 'none') ? 'none' : 'flex';
+    }
+
     async function loadVoices() {
       try {
         const res = await fetch('/api/voices');
@@ -1526,6 +1545,9 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
       if (!rack) return;
       rack.innerHTML = voicesList.map(v => {
         const safeId = escapeHtml(v.id);
+        const badgeHtml = v.type === 'custom'
+          ? '<span class="tag mono" style="font-size: 9px; padding: 1px 4px; background: var(--color-accent); color: white; border-radius: 4px;">私有克隆</span>'
+          : (v.lang === 'en' ? '<span class="tag mono tag-active" style="font-size: 9px; padding: 1px 4px;">EN</span>' : '');
         return `
         <div class="voice-card ${v.id === activeVoice ? 'active' : ''}"
              onclick="selectVoice('${safeId}')" data-voice="${safeId}">
@@ -1533,7 +1555,7 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
             <div>
               <div style="font-weight: 600; font-size: 12px; color: var(--text-primary); display: flex; align-items: center; gap: 4px;">
                 ${escapeHtml(v.name)}
-                ${v.type === 'custom' ? '<span class="tag mono" style="font-size: 9px; padding: 1px 4px; background: var(--color-accent); color: white; border-radius: 4px;">私有克隆</span>' : ''}
+                ${badgeHtml}
               </div>
               <div class="mono" style="font-size: 10px; color: var(--text-muted); margin-top: 2px;">${escapeHtml(v.role)}</div>
             </div>
@@ -1545,6 +1567,8 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
         </div>
       `;
       }).join('');
+      const rateEl = document.getElementById('rate-slider');
+      if (rateEl) updateSpeedMeter(rateEl.value);
     }
 
     function selectVoice(id) {
@@ -1557,6 +1581,8 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
           el.classList.remove('active');
         }
       });
+      const rateEl = document.getElementById('rate-slider');
+      if (rateEl) updateSpeedMeter(rateEl.value);
     }
 
     let _activeAudio = null;
@@ -1639,6 +1665,32 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
       }
     }
 
+    function _renderMediaCard(item, idx) {
+      const isAct = (item.path === activeVideoPath);
+      const typeTag = item.isExported
+        ? '<span class="tag tag-active" style="font-size: 9px; padding: 1px 5px; flex-shrink: 0;">运镜成片</span>'
+        : (item.category === 'uploaded'
+            ? '<span class="tag" style="font-size: 9px; padding: 1px 5px; flex-shrink: 0;">外部导入</span>'
+            : '<span class="tag" style="font-size: 9px; padding: 1px 5px; flex-shrink: 0;">原始底稿</span>');
+      const timeStr = item.createdAt ? `${escapeHtml(item.createdAt)} · ` : '';
+      return `
+        <div class="card media-lib-card" data-idx="${idx}" style="padding: 8px 10px; margin-bottom: 6px; cursor: pointer; display: flex; justify-content: space-between; align-items: center; gap: 8px; border: 1px solid ${isAct ? 'var(--color-accent)' : 'var(--border-subtle)'}; background: ${isAct ? 'var(--color-accent-subtle)' : 'var(--bg-surface-raised)'}; transition: transform 120ms ease-out;"
+             onclick="selectVideoByIdx(${idx})">
+          <div style="overflow: hidden; flex: 1; min-width: 0;">
+            <div style="display: flex; align-items: center; gap: 6px;">
+              <span style="font-weight: 600; font-size: 12px; text-overflow: ellipsis; white-space: nowrap; overflow: hidden; color: var(--text-primary);" title="${escapeHtml(item.name)}">${escapeHtml(item.name)}</span>
+              ${typeTag}
+            </div>
+            <div class="mono" style="font-size: 10px; color: var(--text-muted); margin-top: 3px; display: flex; align-items: center; gap: 6px; flex-wrap: wrap;">
+              <span>${timeStr}${escapeHtml(item.size)} · ${escapeHtml(item.durationText)}</span>
+              ${item.matchedProject ? `<span style="color: var(--color-accent-text); font-weight: 500;">· 工程已匹配 (${escapeHtml(item.matchConfidence)})</span>` : ''}
+            </div>
+          </div>
+          <span class="tag mono lib-select-pill ${isAct ? 'tag-active' : ''}" style="flex-shrink: 0;">${isAct ? '当前' : '载入'}</span>
+        </div>
+      `;
+    }
+
     async function fetchRecordings() {
       const listEl = document.getElementById('media-library-list');
       try {
@@ -1646,28 +1698,34 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
         const items = await res.json();
         window._mediaLibraryItems = items || [];
         if (items.length === 0) {
-          listEl.innerHTML = '<div style="color: var(--text-muted); text-align: center; padding: 12px;">暂无视频。可点击上方按钮导入。</div>';
+          listEl.innerHTML = '<div style="color: var(--text-muted); text-align: center; padding: 12px;">暂无视频。可点击上方「导入视频」或用 OpenScreen 导出后刷新。</div>';
           const bTxt = document.getElementById('beats-breakdown-text');
           if (bTxt) bTxt.innerText = '等待导入或选择视频';
           return;
         }
 
-        listEl.innerHTML = items.map((item, idx) => `
-          <div class="card" data-idx="${idx}" style="padding: 8px 10px; margin-bottom: 6px; cursor: pointer; display: flex; justify-content: space-between; align-items: center; border: 1px solid ${item.path === activeVideoPath ? 'var(--color-accent)' : 'var(--border-subtle)'}; background: ${item.path === activeVideoPath ? 'var(--color-accent-subtle)' : 'var(--bg-surface-raised)'}; transition: transform 120ms ease-out;"
-               onclick="selectVideoByIdx(${idx})">
-            <div style="overflow: hidden; padding-right: 8px;">
-              <div style="display: flex; align-items: center; gap: 6px;">
-                <span style="font-weight: 600; font-size: 12px; text-overflow: ellipsis; white-space: nowrap; overflow: hidden; color: var(--text-primary);">${escapeHtml(item.name)}</span>
-                ${item.isExported ? '<span class="tag tag-active" style="font-size: 9px; padding: 1px 5px;">运镜成片</span>' : '<span class="tag" style="font-size: 9px; padding: 1px 5px;">原始录制</span>'}
-              </div>
-              <div class="mono" style="font-size: 10px; color: var(--text-muted); margin-top: 3px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
-                <span>${escapeHtml(item.source)} · ${escapeHtml(item.size)} · 时长 ${escapeHtml(item.durationText)}</span>
-                ${item.matchedProject ? `<span style="color: var(--color-accent-text); font-weight: 500;">匹配工程: ${escapeHtml(item.matchedProject)} (${escapeHtml(item.matchConfidence)})</span>` : ''}
-              </div>
-            </div>
-            <span class="tag mono ${item.path === activeVideoPath ? 'tag-active' : ''}">${item.path === activeVideoPath ? 'ACTIVE' : 'SELECT'}</span>
-          </div>
-        `).join('');
+        const primaryHtml = [];
+        const rawHtml = [];
+        items.forEach((item, idx) => {
+          if (item.category === 'raw') {
+            rawHtml.push(_renderMediaCard(item, idx));
+          } else {
+            primaryHtml.push(_renderMediaCard(item, idx));
+          }
+        });
+
+        let fullHtml = primaryHtml.join('');
+        if (rawHtml.length > 0) {
+          fullHtml += `
+            <details style="margin-top: 6px;">
+              <summary style="cursor: pointer; font-size: 10.5px; color: var(--text-muted); padding: 4px 2px; user-select: none;">
+                展开未加运镜的 OpenScreen 原始底稿 (${rawHtml.length})
+              </summary>
+              <div style="margin-top: 6px;">${rawHtml.join('')}</div>
+            </details>
+          `;
+        }
+        listEl.innerHTML = fullHtml;
 
         if (!activeVideoPath && items.length > 0) {
           const preferred = items.find(it => it.isExported || it.name.startsWith('export-')) || items[0];
@@ -1704,17 +1762,20 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
         }
       }
 
-      document.querySelectorAll('#media-library-list .card').forEach(c => {
-        if (c.dataset.path === path) {
+      const libItems = window._mediaLibraryItems || [];
+      document.querySelectorAll('#media-library-list .media-lib-card').forEach(c => {
+        const cIdx = parseInt(c.dataset.idx, 10);
+        const it = libItems[cIdx];
+        const isSelected = Boolean(it && it.path === path);
+        const pill = c.querySelector('.lib-select-pill');
+        if (isSelected) {
           c.style.borderColor = 'var(--color-accent)';
           c.style.background = 'var(--color-accent-subtle)';
-          const tag = c.querySelector('.tag:last-child');
-          if (tag) { tag.className = 'tag mono tag-active'; tag.innerText = 'ACTIVE'; }
+          if (pill) { pill.className = 'tag mono lib-select-pill tag-active'; pill.innerText = '当前'; }
         } else {
           c.style.borderColor = 'var(--border-subtle)';
           c.style.background = 'var(--bg-surface-raised)';
-          const tag = c.querySelector('.tag:last-child');
-          if (tag) { tag.className = 'tag mono'; tag.innerText = 'SELECT'; }
+          if (pill) { pill.className = 'tag mono lib-select-pill'; pill.innerText = '载入'; }
         }
       });
 
@@ -1766,7 +1827,8 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
 
       await fetchBeats(path);
 
-      document.getElementById('duration-target-pill').innerText = `视频时长: ${activeDuration.toFixed(1)}s (预算约 ${Math.round(activeDuration * 4.3)} 字)`;
+      const rateEl = document.getElementById('rate-slider');
+      updateSpeedMeter(rateEl ? rateEl.value : 0);
 
       handleScriptInput();
     }
@@ -1948,14 +2010,20 @@ ${p.hint}
 
       const text = document.getElementById('script-textarea').value.trim();
       const paras = text.split(/\n\s*\n/).map(p => p.trim()).filter(p => p.length > 0);
+      const isEn = (getActiveVoiceLang() === 'en');
+      const unitLabel = isEn ? '词' : '字';
+      const rateVal = parseInt(document.getElementById('rate-slider').value, 10) || 0;
+      const unitsPerSec = (isEn ? 2.4 : 4.3) * (1 + rateVal / 100);
+      const tol = isEn ? 4 : 5;
 
       let fitCount = 0;
       let overCount = 0;
 
       container.innerHTML = phases.map((p, idx) => {
         const paraText = paras[idx] || "";
-        const cCount = paraText.replace(/\s+/g, '').length;
-        const budget = p.char_budget || 20;
+        const cCount = countSpokenUnits(paraText);
+        const pDur = Math.max(0.5, Number(p.duration || (p.end - p.start) || 4));
+        const budget = Math.max(3, Math.round(pDur * unitsPerSec * 0.92));
 
         let statusClass = "tag";
         let statusText = "待生成";
@@ -1963,21 +2031,21 @@ ${p.hint}
         let bg = "var(--bg-surface-raised)";
 
         if (cCount > 0) {
-          if (Math.abs(cCount - budget) <= 5) {
+          if (Math.abs(cCount - budget) <= tol) {
             statusClass = "tag tag-active";
-            statusText = `${cCount}/${budget}字`;
+            statusText = `${cCount}/${budget}${unitLabel}`;
             borderColor = "var(--color-success)";
             bg = "var(--color-success-subtle)";
             fitCount++;
-          } else if (cCount > budget + 5) {
+          } else if (cCount > budget + tol) {
             statusClass = "tag";
-            statusText = `偏长 ${cCount}/${budget}字`;
+            statusText = `偏长 ${cCount}/${budget}${unitLabel}`;
             borderColor = "var(--color-danger)";
             bg = "var(--color-danger-subtle)";
             overCount++;
           } else {
             statusClass = "tag";
-            statusText = `稍短 ${cCount}/${budget}字`;
+            statusText = `稍短 ${cCount}/${budget}${unitLabel}`;
             borderColor = "var(--color-warning)";
             bg = "var(--color-warning-subtle)";
             fitCount++;
@@ -2049,30 +2117,48 @@ ${p.hint}
       seekToPhase(phases[idx].index, newStart);
     }
 
+    function countSpokenUnits(text) {
+      const s = String(text || '').trim();
+      if (!s) return 0;
+      if (getActiveVoiceLang() === 'en') {
+        const m = s.match(/[A-Za-z0-9]+(?:['’-][A-Za-z0-9]+)*/g);
+        return m ? m.length : 0;
+      }
+      return s.replace(/\s+/g, '').length;
+    }
+
     function updateSpeedMeter(val) {
-      const v = parseInt(val, 10);
+      const v = parseInt(val, 10) || 0;
       document.getElementById('rate-label').innerText = (v >= 0 ? `+${v}%` : `${v}%`);
-      const base = 4.3 * (1 + v / 100);
-      document.getElementById('speed-meter').innerText = `${base.toFixed(1)} 字/秒`;
+      const isEn = (getActiveVoiceLang() === 'en');
+      const baseRate = (isEn ? 2.4 : 4.3) * (1 + v / 100);
+      document.getElementById('speed-meter').innerText = isEn ? `${baseRate.toFixed(1)} 词/秒` : `${baseRate.toFixed(1)} 字/秒`;
+      const durPill = document.getElementById('duration-target-pill');
+      if (durPill && activeDuration > 0) {
+        const unitLabel = isEn ? '词' : '字';
+        durPill.innerText = `视频时长: ${activeDuration.toFixed(1)}s (预算约 ${Math.round(activeDuration * baseRate)} ${unitLabel})`;
+      }
       recalculateMetrics();
     }
 
     function recalculateMetrics() {
       const text = document.getElementById('script-textarea').value.trim();
-      const chars = text.replace(/\s+/g, '').length;
+      const isEn = (getActiveVoiceLang() === 'en');
+      const unitLabel = isEn ? '词' : '字';
+      const units = countSpokenUnits(text);
       
-      const v = parseInt(document.getElementById('rate-slider').value, 10);
-      const charsPerSec = 4.3 * (1 + v / 100);
-      const estSec = chars > 0 ? (chars / charsPerSec) : 0;
+      const v = parseInt(document.getElementById('rate-slider').value, 10) || 0;
+      const unitsPerSec = (isEn ? 2.4 : 4.3) * (1 + v / 100);
+      const estSec = units > 0 ? (units / unitsPerSec) : 0;
       const delta = estSec - activeDuration;
 
-      document.getElementById('char-count-text').innerText = `字数: ${chars} 字`;
+      document.getElementById('char-count-text').innerText = isEn ? `词数: ${units} 词` : `字数: ${units} 字`;
       document.getElementById('speech-sec-text').innerText = `朗读预估: ${estSec.toFixed(1)}s`;
 
       const deltaEl = document.getElementById('delta-sec-text');
       const statusBadge = document.getElementById('fit-status-badge');
 
-      if (chars === 0) {
+      if (units === 0) {
         deltaEl.innerText = "时间偏差: 0.0s";
         statusBadge.className = "tag";
         statusBadge.innerText = "无文本";
@@ -2276,15 +2362,19 @@ ${p.hint}
     async function triggerSmartAdaptScript() {
       const text = document.getElementById('script-textarea').value.trim();
       if (text.length < 4) {
-        alert('请先在下方输入框中写下您的操作步骤或要点！');
+        alert('请先在下方输入框中写下您的操作步骤或要点（哪怕一行背景说明也可以）！');
         return;
       }
       const btn = document.getElementById('btn-adapt-script');
       const hint = document.getElementById('adapt-hint-badge');
-      btn.innerText = '正在精准拟合分镜...';
+      const curPhases = window.activePhases || [];
+      const ratePct = parseInt(document.getElementById('rate-slider').value, 10) || 0;
+      const voiceLang = getActiveVoiceLang();
+
+      btn.innerText = '正在抽帧看图拟合分镜...';
       btn.disabled = true;
       if (hint) {
-        hint.innerText = '正在按视频秒数与分镜节拍计算最优表达...';
+        hint.innerText = `正在提取 ${curPhases.length || ''} 个分镜画面帧并按时间窗精准拟合，请稍候...`;
         hint.style.color = 'var(--color-warning)';
       }
 
@@ -2295,7 +2385,10 @@ ${p.hint}
           body: JSON.stringify({
             text: text,
             duration: activeDuration,
-            videoPath: activeVideoPath
+            videoPath: activeVideoPath,
+            phases: curPhases,
+            ratePercent: ratePct,
+            voiceLang: voiceLang
           })
         });
         const data = await res.json();
@@ -2385,12 +2478,13 @@ ${p.hint}
           : '正在进行音视频精确对齐与字幕压制，请稍候...';
       }
 
-      const v = parseInt(document.getElementById('rate-slider').value, 10);
+      const v = parseInt(document.getElementById('rate-slider').value, 10) || 0;
       const rateStr = v >= 0 ? `+${v}%` : `${v}%`;
-      const burnSubs = document.getElementById('burn-sub-toggle').checked;
-      const subtitleDock = document.getElementById('subtitle-dock-toggle') ? document.getElementById('subtitle-dock-toggle').checked : false;
-      const holdLastFrame = document.getElementById('hold-last-frame-toggle') ? document.getElementById('hold-last-frame-toggle').checked : true;
-      const fontSize = document.getElementById('sub-fontsize-select').value || "10.5";
+      const subModeVal = document.getElementById('sub-fontsize-select').value || "10.5";
+      const burnSubs = (subModeVal !== 'none');
+      const subtitleDock = burnSubs && document.getElementById('subtitle-dock-toggle') ? document.getElementById('subtitle-dock-toggle').checked : false;
+      const holdLastFrame = true;
+      const fontSize = burnSubs ? subModeVal : "10.5";
 
       try {
         const res = await fetch('/api/generate', {
@@ -2471,12 +2565,34 @@ ${p.hint}
 </html>"""
 
 def get_edge_tts_cmd():
-    """获取 edge-tts 执行命令 (支持本地虚拟环境/系统 PATH、uvx 或 python 模块调用)"""
+    """获取 edge-tts 执行命令 (优先本地 .venv，兼容系统 PATH、uvx 或 python 模块调用)"""
+    for cand in (
+        BASE_DIR / ".venv/bin/edge-tts",
+        BASE_DIR / ".venv/Scripts/edge-tts.exe",
+        BASE_DIR / ".venv_tts/bin/edge-tts",
+        BASE_DIR / ".venv_tts/Scripts/edge-tts.exe",
+    ):
+        if cand.exists():
+            return [str(cand)]
     if shutil.which("edge-tts"):
         return ["edge-tts"]
     if shutil.which("uvx"):
         return ["uvx", "edge-tts"]
     return [sys.executable, "-m", "edge_tts"]
+
+
+def _format_file_time(p: Path) -> str:
+    """将文件修改/创建时间格式化为紧凑易读的时间戳（如 11-30 14:32）"""
+    try:
+        st = p.stat()
+        ts = getattr(st, "st_birthtime", None) or st.st_mtime
+        lt = time.localtime(ts)
+        cur_year = time.localtime().tm_year
+        if lt.tm_year == cur_year:
+            return time.strftime("%m-%d %H:%M", lt)
+        return time.strftime("%Y-%m-%d %H:%M", lt)
+    except Exception:
+        return ""
 
 def get_video_duration(file_path):
     """【V3.3】复用三层降级时长解析（ffprobe -> ffmpeg -> 纯 Python MP4 mvhd 解析）"""
@@ -2591,7 +2707,10 @@ class WorkbenchHandler(SimpleHTTPRequestHandler):
                         ]
                         subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=90)
                     else:
-                        text = f"你好，我是{voice_entry['name']}，很高兴为您带来本期功能教程解说。"
+                        if voice_entry.get("lang") == "en":
+                            text = f"Hi! I'm {voice_entry['name']}, ready to narrate your software tutorial."
+                        else:
+                            text = f"你好，我是{voice_entry['name']}，很高兴为您带来本期功能教程解说。"
                         cmd = get_edge_tts_cmd() + ["--voice", voice_entry["voice_id"], "--text", text, "--write-media", str(preview_file)]
                         subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=25)
                 except subprocess.TimeoutExpired:
@@ -2695,7 +2814,9 @@ class WorkbenchHandler(SimpleHTTPRequestHandler):
                         "name": f.name,
                         "path": resolved,
                         "size": f"{size_mb} MB",
+                        "createdAt": _format_file_time(f),
                         "source": "OpenScreen 导出成片",
+                        "category": "exported",
                         "isExported": True,
                         "duration": dur,
                         "durationText": dur_text,
@@ -2719,7 +2840,9 @@ class WorkbenchHandler(SimpleHTTPRequestHandler):
                             "name": f.name,
                             "path": resolved,
                             "size": f"{size_mb} MB",
+                            "createdAt": _format_file_time(f),
                             "source": "OpenScreen 导出成片" if is_exp else "外部导入视频",
+                            "category": "exported" if is_exp else "uploaded",
                             "isExported": is_exp,
                             "duration": dur,
                             "durationText": dur_text
@@ -2739,7 +2862,9 @@ class WorkbenchHandler(SimpleHTTPRequestHandler):
                         "name": f.name,
                         "path": resolved,
                         "size": f"{size_mb} MB",
+                        "createdAt": _format_file_time(f),
                         "source": "OpenScreen 原始底稿 (无运镜)",
+                        "category": "raw",
                         "isExported": False,
                         "duration": dur,
                         "durationText": dur_text
@@ -2925,8 +3050,18 @@ class WorkbenchHandler(SimpleHTTPRequestHandler):
                 duration = safe_duration(data.get("duration"), 42.5)
                 raw_vpath = str(data.get("videoPath") or "").strip()
                 video_path = Path(raw_vpath) if raw_vpath else None
+                req_phases = data.get("phases") if isinstance(data.get("phases"), list) else None
+                rate_pct = int(data.get("ratePercent") or 0)
+                voice_lang = str(data.get("voiceLang") or "zh").strip()
 
-                res = adapt_script_to_duration(text, duration, video_path)
+                res = adapt_script_to_duration(
+                    text,
+                    duration,
+                    video_path,
+                    phases=req_phases,
+                    rate_pct=rate_pct,
+                    voice_lang=voice_lang
+                )
 
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -2935,6 +3070,7 @@ class WorkbenchHandler(SimpleHTTPRequestHandler):
                     "success": True,
                     "script": res.get("script", ""),
                     "source": res.get("source", "rule"),
+                    "visionUsed": bool(res.get("vision_used", False)),
                     "phases": res.get("phases", []),
                     "paragraphs": res.get("paragraphs", []),
                     "message": res.get("message", "")
@@ -3061,8 +3197,11 @@ class WorkbenchHandler(SimpleHTTPRequestHandler):
                         else:
                             raise RuntimeError(f"专属音色合成失败: {err_msg[-400:]}")
                 else:
-                    # 1. 跑 Edge-TTS 生成音频与干净字幕（V3.5 发声前应用多音字纠偏，生成后将 SRT 还原为原始正确汉字）
-                    edge_tts_text, edge_restore_pairs = apply_edge_tts_pronunciation(script)
+                    # 1. 跑 Edge-TTS 生成音频与干净字幕（中文音色发声前应用多音字纠偏，生成后将 SRT 还原为原始正确汉字）
+                    if voice_entry.get("lang") == "en":
+                        edge_tts_text, edge_restore_pairs = script, []
+                    else:
+                        edge_tts_text, edge_restore_pairs = apply_edge_tts_pronunciation(script)
                     tts_cmd = get_edge_tts_cmd() + [
                         "--voice", voice_entry["voice_id"],
                         "--text", edge_tts_text,
@@ -3083,8 +3222,10 @@ class WorkbenchHandler(SimpleHTTPRequestHandler):
                 bilingual_warning = ""
                 use_ass_file = False
                 actual_v_dur = get_video_duration(video_path)
+                vw, vh = get_video_resolution(video_path)
                 align_res = {}
                 req_phases = data.get("phases")
+                bilingual_items = []
                 if srt_path.exists():
                     raw_srt = srt_path.read_text(encoding="utf-8")
                     cleaned_srt = sanitize_srt(raw_srt)
@@ -3120,16 +3261,6 @@ class WorkbenchHandler(SimpleHTTPRequestHandler):
                         if has_any_trans:
                             srt_path.write_text(bilingual_srt, encoding="utf-8")
                             bilingual_applied = True
-                            if burn_subs:
-                                ass_content = build_bilingual_ass(
-                                    bilingual_items,
-                                    font_name=get_subtitle_font(),
-                                    font_size=font_size,
-                                    margin_v=max(14, margin_v - 4),
-                                    dock_mode=subtitle_dock
-                                )
-                                ass_path.write_text(ass_content, encoding="utf-8")
-                                use_ass_file = True
 
                 # 3. 计算物理音画时长与画面末尾定格延长保底 (杜绝配音未完画面被切断)
                 actual_v_dur = get_video_duration(video_path)
@@ -3156,14 +3287,46 @@ class WorkbenchHandler(SimpleHTTPRequestHandler):
                     pad_dur = round(actual_a_dur - actual_v_dur + 0.5, 2)
                     v_filters.append(f"tpad=stop_mode=clone:stop_duration={pad_dur}")
 
-                # 【V3.3 底部独立字幕槽 (方案 B · 原画面 100% 不缩放 + 底部外扩专属字幕带，永不遮挡按钮与弹窗)】
+                # 【V3.6 瘦身独立字幕槽 (96px 双语 / 64px 单语 + 1px 微分隔线 + 1:1 真实像素垂直居中，零遮挡且不空旷)】
                 dock_pad_filter = ""
-                if burn_subs and subtitle_dock:
-                    vw, vh = get_video_resolution(video_path)
-                    if vw > 0 and vh > 0:
-                        ratio = 0.141 if bilingual_applied else 0.105
-                        pad_h = max(72, int(round((vh * ratio) / 2.0)) * 2)
-                        dock_pad_filter = f"pad={vw}:{vh + pad_h}:0:0:color=#0d1117"
+                pad_h = 0
+                if burn_subs and subtitle_dock and vw > 0 and vh > 0:
+                    pad_h = compute_dock_height(vh, is_bilingual=bilingual_applied)
+                    dock_pad_filter = f"pad={vw}:{vh + pad_h}:0:0:color=#0d1117,drawbox=x=0:y={vh}:w={vw}:h=1:color=white@0.10:t=fill"
+
+                # 生成 ASS（双语模式 或 独立字幕槽单语模式均统一走 ASS 精确排版与垂直居中）
+                if burn_subs and bilingual_applied and bilingual_items:
+                    ass_content = build_bilingual_ass(
+                        bilingual_items,
+                        font_name=get_subtitle_font(),
+                        font_size=font_size,
+                        margin_v=max(14, margin_v - 4),
+                        dock_mode=subtitle_dock,
+                        video_w=vw if subtitle_dock else 0,
+                        video_h=vh if subtitle_dock else 0,
+                        dock_h=pad_h if subtitle_dock else 0
+                    )
+                    ass_path.write_text(ass_content, encoding="utf-8")
+                    use_ass_file = True
+                elif burn_subs and subtitle_dock and pad_h > 0 and srt_path.exists():
+                    single_cues = parse_srt_blocks(srt_path.read_text(encoding="utf-8"))
+                    single_items = [
+                        {"index": c["index"], "time": c["time"], "primary": c["text"], "secondary": ""}
+                        for c in single_cues
+                    ]
+                    if single_items:
+                        ass_content = build_bilingual_ass(
+                            single_items,
+                            font_name=get_subtitle_font(),
+                            font_size=font_size,
+                            margin_v=0,
+                            dock_mode=True,
+                            video_w=vw,
+                            video_h=vh,
+                            dock_h=pad_h
+                        )
+                        ass_path.write_text(ass_content, encoding="utf-8")
+                        use_ass_file = True
 
                 # FFmpeg 压制合成 (双语优先使用分级排版 ASS；单语保持紧凑黑底或纯净字幕槽样式)
                 sub_filter_str = ""
