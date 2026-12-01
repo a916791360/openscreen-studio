@@ -16,6 +16,7 @@ venv/
 
 # User Local LLM Config & Keys (Never commit!)
 llm_config.json
+pronunciation_custom.json
 *.key
 *.token
 .env

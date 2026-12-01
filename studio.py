@@ -48,6 +48,13 @@ from ai_script_generator import (
     safe_duration,
     CHARS_PER_SECOND
 )
+from pronunciation_dict import (
+    load_custom_pronunciation_rules,
+    save_custom_pronunciation_rules,
+    get_builtin_preview_list,
+    apply_edge_tts_pronunciation,
+    restore_srt_after_edge_tts,
+)
 
 PORT = int(os.environ.get("PORT", 8765))
 BASE_DIR = Path(__file__).resolve().parent
@@ -398,7 +405,7 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
     <div style="max-width: 1400px; margin: 0 auto; padding: 10px 20px; display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;">
       <div style="display: flex; align-items: center; gap: 10px;">
         <span style="font-weight: 700; font-size: 13px; letter-spacing: 0.5px; color: var(--text-primary);">OPENSCREEN STUDIO</span>
-        <span class="tag mono tag-active" style="font-size: 10px;">V3.3</span>
+        <span class="tag mono tag-active" style="font-size: 10px;">V3.5</span>
         <select id="history-project-select" onchange="loadHistoryProject(this.value)" title="一键回载历史项目快照（还原视频、文案、分镜秒数、打码区间与音色）" style="background: var(--bg-well); border: 1px solid var(--border-default); color: var(--text-primary); border-radius: 6px; padding: 3px 8px; font-size: 11px; max-width: 240px; outline: none; cursor: pointer;">
           <option value="">📂 历史项目回载 (0)</option>
         </select>
@@ -545,6 +552,10 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
             </span>
           </div>
           <div style="display: flex; align-items: center; gap: 8px;">
+            <button class="btn btn-sm" onclick="openPronunciationModal()" style="display: flex; align-items: center; gap: 5px;" title="V3.5 多音字智能纠偏引擎：内置 130+ 教程高频多音词，支持自定义读音且不改字幕原文">
+              <span>🗣️ 多音字纠偏</span>
+              <span id="pron-count-pill" class="tag mono tag-active" style="font-size: 10px; padding: 1px 5px;">130+</span>
+            </button>
             <button class="btn btn-sm" onclick="openLlmModal()" style="display: flex; align-items: center; gap: 6px;" title="绑定大模型并控制提示词风格与限制">
               <svg class="icon" viewBox="0 0 24 24"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg>
               <span>模型与提示词设置</span>
@@ -823,6 +834,48 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
     </div>
   </div>
 
+  <!-- V3.5 Pronunciation / Polyphone Dictionary Modal -->
+  <div id="pron-modal" style="position: fixed; inset: 0; background: rgba(0,0,0,0.72); backdrop-filter: blur(5px); display: none; z-index: 1020; align-items: center; justify-content: center; padding: 20px;">
+    <div class="card" style="width: 680px; max-width: 100%; max-height: 88vh; display: flex; flex-direction: column; overflow: hidden; box-shadow: 0 16px 50px rgba(0,0,0,0.65); border: 1px solid var(--border-focus);">
+      <div class="card-header" style="padding: 12px 18px;">
+        <div style="display: flex; align-items: center; gap: 8px;">
+          <span style="font-weight: 700; font-size: 13px; color: var(--text-primary);">🗣️ 多音字发音纠偏引擎 (V3.5)</span>
+          <span class="tag mono tag-active" id="pron-modal-stats" style="font-size: 10px;">内置 130+ 条生效中</span>
+        </div>
+        <button class="btn btn-sm" onclick="closePronunciationModal()" style="padding: 2px 8px; font-size: 12px;">✕</button>
+      </div>
+      <div style="padding: 14px 18px; overflow-y: auto; display: flex; flex-direction: column; gap: 12px;">
+        <div style="background: var(--bg-header); border: 1px solid var(--border-subtle); border-radius: 8px; padding: 10px 12px; font-size: 11px; color: var(--text-secondary); line-height: 1.6;">
+          <b>原理说明：</b>仅矫正配音发声，<b>画面字幕 100% 保持您的原始正确汉字</b>。已内置解决 <code>弹窗(tán)</code>、<code>大都是/都是(dōu)</code>、<code>微调/调优(tiáo)</code>、<code>时长/很长(cháng)</code>、<code>重跑/重做/重置(chóng)</code>、<code>一行/多行(háng)</code>、<code>切换/切回(qiē)</code> 等 130+ 软件讲解高频多音词。
+        </div>
+
+        <!-- Custom Rules Editor -->
+        <div style="background: var(--bg-header); border: 1px solid var(--border-subtle); border-radius: 8px; padding: 12px 14px;">
+          <div style="font-weight: 600; font-size: 12px; color: var(--text-primary); margin-bottom: 8px;">
+            自定义发音纠偏（支持写「带调拼音」如 <code>tan2 chuang1</code> 或「同音字」如 <code>谈窗</code>）
+          </div>
+          <div style="display: flex; gap: 8px; margin-bottom: 10px; flex-wrap: wrap;">
+            <input type="text" id="pron-input-word" placeholder="易错原词，如：重压" style="flex: 1; min-width: 120px; background: var(--bg-well); border: 1px solid var(--border-default); color: var(--text-primary); border-radius: 6px; padding: 6px 10px; font-size: 12px; outline: none;">
+            <input type="text" id="pron-input-reading" placeholder="目标读音，如：chong2 ya1 或 虫压" style="flex: 1.4; min-width: 180px; background: var(--bg-well); border: 1px solid var(--border-default); color: var(--text-primary); border-radius: 6px; padding: 6px 10px; font-size: 12px; outline: none;">
+            <button class="btn btn-primary btn-sm" onclick="addCustomPronRule()" style="padding: 6px 14px;">+ 添加规则</button>
+          </div>
+          <div id="pron-custom-list" style="display: flex; flex-direction: column; gap: 6px; max-height: 180px; overflow-y: auto;"></div>
+        </div>
+
+        <!-- Builtin Preview -->
+        <details style="background: var(--bg-header); border: 1px solid var(--border-subtle); border-radius: 8px; padding: 10px 14px;">
+          <summary style="cursor: pointer; font-weight: 600; font-size: 12px; color: var(--text-primary); user-select: none;">
+            查看内置软件教程多音字词库（已自动拦截 rjieba 错切词）
+          </summary>
+          <div id="pron-builtin-grid" class="mono" style="margin-top: 10px; display: flex; flex-wrap: wrap; gap: 6px; max-height: 200px; overflow-y: auto;"></div>
+        </details>
+      </div>
+      <div class="card-header" style="border-top: 1px solid var(--border-subtle); border-bottom: none; border-radius: 0; padding: 10px 18px; justify-content: flex-end; gap: 8px;">
+        <button class="btn" onclick="closePronunciationModal()">关闭</button>
+      </div>
+    </div>
+  </div>
+
   <audio id="voice-previewer" style="display: none;"></audio>
 
   <script>
@@ -855,6 +908,101 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
       await loadVoices();
       await fetchRecordings();
       await fetchHistoryProjects();
+      await loadPronunciationDict();
+    }
+
+    // ============ V3.5 多音字发音纠偏词典管理 ============
+    let customPronRules = [];
+    let builtinPronList = [];
+
+    async function loadPronunciationDict() {
+      try {
+        const res = await fetch('/api/pronunciation');
+        const data = await res.json();
+        customPronRules = data.custom || [];
+        builtinPronList = data.builtin || [];
+        updatePronPill();
+      } catch (e) {}
+    }
+
+    function updatePronPill() {
+      const total = builtinPronList.length + customPronRules.length;
+      const pill = document.getElementById('pron-count-pill');
+      const stats = document.getElementById('pron-modal-stats');
+      if (pill) pill.innerText = `${total} 词`;
+      if (stats) stats.innerText = `内置 ${builtinPronList.length} 条 + 自定义 ${customPronRules.length} 条`;
+    }
+
+    async function openPronunciationModal() {
+      await loadPronunciationDict();
+      renderPronModalLists();
+      const m = document.getElementById('pron-modal');
+      if (m) m.style.display = 'flex';
+    }
+
+    function closePronunciationModal() {
+      const m = document.getElementById('pron-modal');
+      if (m) m.style.display = 'none';
+    }
+
+    function renderPronModalLists() {
+      const cBox = document.getElementById('pron-custom-list');
+      const bBox = document.getElementById('pron-builtin-grid');
+      if (cBox) {
+        if (!customPronRules.length) {
+          cBox.innerHTML = `<div style="font-size: 11px; color: var(--text-muted); padding: 6px 2px;">暂无自定义词条。如遇到项目专有词念错，可在上方快速添加。</div>`;
+        } else {
+          cBox.innerHTML = customPronRules.map((r, i) => `
+            <div class="mono" style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:5px 10px;background:var(--bg-well);border:1px solid var(--border-subtle);border-radius:6px;font-size:11px;">
+              <div><b style="color:var(--text-primary);">${escapeHtml(r.word)}</b> <span style="color:var(--text-muted);">→</span> <span style="color:var(--color-accent-text);">${escapeHtml(r.reading)}</span></div>
+              <button class="btn btn-sm" onclick="removeCustomPronRule(${i})" style="padding:1px 6px;font-size:10px;color:var(--color-danger);">删除</button>
+            </div>
+          `).join('');
+        }
+      }
+      if (bBox) {
+        bBox.innerHTML = builtinPronList.map(it =>
+          `<span style="font-size:10px;padding:2px 7px;border-radius:4px;background:var(--bg-well);border:1px solid var(--border-subtle);color:var(--text-secondary);">${escapeHtml(it.word)} <b style="color:var(--color-accent-text);">${escapeHtml(it.pinyin)}</b></span>`
+        ).join('');
+      }
+      updatePronPill();
+    }
+
+    async function addCustomPronRule() {
+      const wEl = document.getElementById('pron-input-word');
+      const rEl = document.getElementById('pron-input-reading');
+      const word = (wEl ? wEl.value : '').trim();
+      const reading = (rEl ? rEl.value : '').trim();
+      if (!word || !reading) {
+        alert('请同时填写「易错原词」和「目标读音」');
+        return;
+      }
+      customPronRules = customPronRules.filter(x => x.word !== word);
+      customPronRules.unshift({ word, reading, note: '' });
+      await savePronRulesToServer();
+      if (wEl) wEl.value = '';
+      if (rEl) rEl.value = '';
+      renderPronModalLists();
+    }
+
+    async function removeCustomPronRule(idx) {
+      customPronRules.splice(idx, 1);
+      await savePronRulesToServer();
+      renderPronModalLists();
+    }
+
+    async function savePronRulesToServer() {
+      try {
+        const res = await fetch('/api/pronunciation', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ rules: customPronRules })
+        });
+        const data = await res.json();
+        if (data.success && Array.isArray(data.custom)) {
+          customPronRules = data.custom;
+        }
+      } catch (e) {}
     }
 
     // ============ V3.2 历史项目一键回载 ============
@@ -2474,6 +2622,16 @@ class WorkbenchHandler(SimpleHTTPRequestHandler):
             self.wfile.write(json.dumps({"url": f"/media?path={urllib.parse.quote(str(preview_file))}"}).encode("utf-8"))
             return
 
+        elif path == "/api/pronunciation":
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(json.dumps({
+                "custom": load_custom_pronunciation_rules(),
+                "builtin": get_builtin_preview_list()
+            }, ensure_ascii=False).encode("utf-8"))
+            return
+
         elif path == "/api/beats":
             video_path = query.get("video", [""])[0]
             override_proj = query.get("project", [""])[0]
@@ -2743,6 +2901,15 @@ class WorkbenchHandler(SimpleHTTPRequestHandler):
                 self.wfile.write(json.dumps({"success": True}).encode("utf-8"))
                 return
 
+            elif path == "/api/pronunciation":
+                data = self._read_json_body()
+                saved = save_custom_pronunciation_rules(data.get("rules") or [])
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(json.dumps({"success": True, "custom": saved}, ensure_ascii=False).encode("utf-8"))
+                return
+
             elif path == "/api/test-llm":
                 data = self._read_json_body()
                 ok, msg = test_llm_connection(data)
@@ -2894,10 +3061,11 @@ class WorkbenchHandler(SimpleHTTPRequestHandler):
                         else:
                             raise RuntimeError(f"专属音色合成失败: {err_msg[-400:]}")
                 else:
-                    # 1. 跑 Edge-TTS 生成音频与干净字幕
+                    # 1. 跑 Edge-TTS 生成音频与干净字幕（V3.5 发声前应用多音字纠偏，生成后将 SRT 还原为原始正确汉字）
+                    edge_tts_text, edge_restore_pairs = apply_edge_tts_pronunciation(script)
                     tts_cmd = get_edge_tts_cmd() + [
                         "--voice", voice_entry["voice_id"],
-                        "--text", script,
+                        "--text", edge_tts_text,
                         "--rate", rate,
                         "--write-media", str(audio_path),
                         "--write-subtitles", str(srt_path)
@@ -2906,6 +3074,9 @@ class WorkbenchHandler(SimpleHTTPRequestHandler):
                         subprocess.run(tts_cmd, check=True, timeout=120)
                     except subprocess.TimeoutExpired:
                         raise RuntimeError("Edge-TTS 在线语音合成超时（超过 120 秒），请检查网络连接后重试")
+                    if edge_restore_pairs and srt_path.exists():
+                        restored_srt = restore_srt_after_edge_tts(srt_path.read_text(encoding="utf-8"), edge_restore_pairs)
+                        srt_path.write_text(restored_srt, encoding="utf-8")
 
                 # 2. 净化 SRT 格式并执行【V3.0+ 分镜级时间轴硬锚定】，彻底消除滚雪球抢跑/延后
                 bilingual_applied = False
