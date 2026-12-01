@@ -18,7 +18,9 @@ import math
 import os
 import re
 import shutil
+import struct
 import subprocess
+import sys
 import tempfile
 import time
 import urllib.request
@@ -29,7 +31,71 @@ from pathlib import Path
 # 中文自然朗读语速（字/秒，包含字间停顿，以 Edge-TTS 神经网络男/女声为实测基准）
 CHARS_PER_SECOND = 4.3
 
-OPENSCREEN_RECORDINGS_DIR = Path.home() / "Library/Application Support/openscreen/recordings"
+def get_openscreen_base_dirs() -> list:
+    """【V3.3 跨平台】枚举当前操作系统下所有可能的 OpenScreen 应用数据根目录"""
+    cands = []
+    env_dir = os.environ.get("OPENSCREEN_DIR", "").strip()
+    if env_dir:
+        cands.append(Path(env_dir))
+    if sys.platform == "win32":
+        for env_key in ("APPDATA", "LOCALAPPDATA"):
+            val = os.environ.get(env_key)
+            if val:
+                cands.append(Path(val) / "openscreen")
+                cands.append(Path(val) / "OpenScreen")
+        cands.append(Path.home() / "AppData/Roaming/openscreen")
+        cands.append(Path.home() / "AppData/Roaming/OpenScreen")
+        cands.append(Path.home() / "AppData/Local/openscreen")
+    elif sys.platform == "darwin":
+        cands.append(Path.home() / "Library/Application Support/openscreen")
+        cands.append(Path.home() / "Library/Application Support/OpenScreen")
+    else:
+        xdg = os.environ.get("XDG_CONFIG_HOME")
+        if xdg:
+            cands.append(Path(xdg) / "openscreen")
+            cands.append(Path(xdg) / "OpenScreen")
+        cands.append(Path.home() / ".config/openscreen")
+        cands.append(Path.home() / ".config/OpenScreen")
+    # 去重（忽略大小写重复）
+    seen = set()
+    result = []
+    for p in cands:
+        key = str(p).lower()
+        if key not in seen:
+            seen.add(key)
+            result.append(p)
+    return result
+
+def get_openscreen_recordings_dir() -> Path:
+    """【V3.3 跨平台】返回主 OpenScreen recordings 目录"""
+    bases = get_openscreen_base_dirs()
+    for b in bases:
+        rec = b / "recordings"
+        if rec.exists():
+            return rec
+    return (bases[0] / "recordings") if bases else (Path.home() / "openscreen/recordings")
+
+def get_openscreen_project_dirs() -> list:
+    """
+    【V3.3 跨平台 & 新旧 OpenScreen 目录兼容】
+    新版 OpenScreen 将 .openscreen 工程文件存放在 projects/，录屏 MP4 与 .cursor.json 存放在 recordings/；
+    旧版则全部平铺在 recordings/。此处同时返回存在的 projects/、recordings/ 与根目录！
+    """
+    dirs = []
+    seen = set()
+    for base in get_openscreen_base_dirs():
+        for sub in (base / "projects", base / "recordings", base):
+            if sub.exists() and sub.is_dir():
+                try:
+                    rk = str(sub.resolve()).lower()
+                except Exception:
+                    rk = str(sub).lower()
+                if rk not in seen:
+                    seen.add(rk)
+                    dirs.append(sub)
+    return dirs
+
+OPENSCREEN_RECORDINGS_DIR = get_openscreen_recordings_dir()
 CONFIG_FILE = Path(__file__).resolve().parent / "llm_config.json"
 
 def safe_duration(val, default: float = 42.5) -> float:
@@ -611,57 +677,381 @@ def clean_script_text(text: str) -> str:
     t = re.sub(r'\n```$', '', t)
     return t.strip()
 
-def get_file_duration(p: Path) -> float:
-    """获取音视频文件精确物理时长"""
-    if not p or not p.exists():
-        return 0.0
+def _parse_mp4_duration_pure_python(p: Path) -> float:
+    """
+    【V3.3 零依赖纯 Python MP4/MOV 时长解析器】
+    直接读取 ISO BMFF 容器中的 moov -> mvhd atom（支持 32 位 version 0 与 64 位 version 1）。
+    即使本机未安装 ffprobe / ffmpeg，也能毫秒级精准获取任何 MP4/MOV 的物理时长。
+    """
     try:
-        cmd = ['ffprobe', '-v', 'error', '-show_entries', 'format=duration', '-of', 'default=noprint_wrappers=1:nokey=1', str(p)]
-        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=5)
-        return float(res.stdout.strip())
+        file_size = p.stat().st_size
+        with open(p, "rb") as f:
+            def _scan(start: int, end: int, depth: int = 0) -> float:
+                if depth > 4:
+                    return 0.0
+                pos = start
+                while pos + 8 <= end:
+                    f.seek(pos)
+                    hdr = f.read(8)
+                    if len(hdr) < 8:
+                        break
+                    box_size, box_type = struct.unpack(">I4s", hdr)
+                    hdr_len = 8
+                    if box_size == 1:
+                        ext = f.read(8)
+                        if len(ext) < 8:
+                            break
+                        box_size = struct.unpack(">Q", ext)[0]
+                        hdr_len = 16
+                    elif box_size == 0:
+                        box_size = end - pos
+                    if box_size < hdr_len or pos + box_size > end:
+                        break
+
+                    if box_type == b"mvhd":
+                        f.seek(pos + hdr_len)
+                        body = f.read(min(36, box_size - hdr_len))
+                        if len(body) >= 20:
+                            ver = body[0]
+                            if ver == 0 and len(body) >= 20:
+                                timescale, duration = struct.unpack(">II", body[12:20])
+                                if timescale > 0:
+                                    return duration / float(timescale)
+                            elif ver == 1 and len(body) >= 32:
+                                timescale, duration = struct.unpack(">IQ", body[20:32])
+                                if timescale > 0:
+                                    return duration / float(timescale)
+                    elif box_type == b"moov":
+                        res = _scan(pos + hdr_len, pos + box_size, depth + 1)
+                        if res > 0:
+                            return res
+                    pos += box_size
+                return 0.0
+
+            return _scan(0, file_size)
     except Exception:
         return 0.0
 
+
+def get_file_duration(p: Path) -> float:
+    """
+    【V3.3 三层降级精准时长解析】
+    1. 优先调用 ffprobe；
+    2. 降级解析 ffmpeg -i 输出（兼容仅带 ffmpeg 未带 ffprobe 的精简环境）；
+    3. 最终降级纯 Python 二进制解析 MP4/MOV mvhd atom（0 外部依赖，彻底解决无 ffprobe 时返回 0 导致匹配全失效的问题）。
+    """
+    if not p:
+        return 0.0
+    p = Path(p)
+    if not p.exists():
+        return 0.0
+
+    # Layer 1: ffprobe
+    if shutil.which("ffprobe"):
+        try:
+            cmd = ['ffprobe', '-v', 'error', '-show_entries', 'format=duration', '-of', 'default=noprint_wrappers=1:nokey=1', str(p)]
+            res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=5)
+            val = float(res.stdout.strip())
+            if math.isfinite(val) and val > 0:
+                return val
+        except Exception:
+            pass
+
+    # Layer 2: ffmpeg -i stderr Duration: HH:MM:SS.xx
+    if shutil.which("ffmpeg"):
+        try:
+            res = subprocess.run(['ffmpeg', '-hide_banner', '-i', str(p)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=5)
+            m = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", res.stderr or "")
+            if m:
+                val = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
+                if math.isfinite(val) and val > 0:
+                    return val
+        except Exception:
+            pass
+
+    # Layer 3: Pure Python MP4/MOV mvhd atom parser
+    if p.suffix.lower() in (".mp4", ".mov", ".m4v", ".m4a"):
+        val = _parse_mp4_duration_pure_python(p)
+        if val > 0:
+            return val
+    return 0.0
+
+
+def _collect_all_openscreen_projects() -> list:
+    """【V3.3】跨目录枚举所有 OpenScreen 工程文件（兼容 projects/ 与 recordings/ 以及 .openscreen / .openscreen.json）"""
+    found = []
+    seen = set()
+    for d in get_openscreen_project_dirs():
+        for pat in ("*.openscreen", "*.openscreen.json"):
+            for fp in d.glob(pat):
+                if not fp.is_file():
+                    continue
+                try:
+                    rk = str(fp.resolve()).lower()
+                except Exception:
+                    rk = str(fp).lower()
+                if rk not in seen:
+                    seen.add(rk)
+                    found.append(fp)
+    return found
+
+
+def _resolve_project_media_and_cursor(proj_file: Path, data: dict = None) -> tuple:
+    """
+    【V3.3 跨目录媒体与光标遥测关联】
+    新版 OpenScreen 将工程放在 projects/xxx.openscreen，而源录屏放在 recordings/xxx.mp4。
+    依次通过：1) JSON 内 videoPath/recordingPath 字段；2) 同目录同名 .mp4；3) 任意 recordings/ 目录下同名 .mp4 精准找回！
+    """
+    cand_mp4 = None
+    if isinstance(data, dict):
+        # 检查顶层及嵌套字典中的路径字段
+        path_keys = ("videoPath", "recordingPath", "sourceVideoPath", "sourcePath", "mediaPath", "videoFile")
+        containers = [data]
+        for k in ("video", "recording", "media", "source", "editor", "meta"):
+            if isinstance(data.get(k), dict):
+                containers.append(data[k])
+        for box in containers:
+            for pk in path_keys:
+                raw = box.get(pk)
+                if isinstance(raw, str) and raw.strip():
+                    cleaned = raw.strip()
+                    if cleaned.startswith("file://"):
+                        cleaned = urllib.request.url2pathname(cleaned[7:])
+                    p_try = Path(cleaned)
+                    if p_try.exists() and p_try.is_file():
+                        cand_mp4 = p_try
+                        break
+                    # 相对路径兜底：相对于工程目录或 recordings 目录
+                    for rel_base in [proj_file.parent] + get_openscreen_project_dirs():
+                        p_rel = rel_base / p_try.name
+                        if p_rel.exists() and p_rel.is_file():
+                            cand_mp4 = p_rel
+                            break
+                    if cand_mp4:
+                        break
+            if cand_mp4:
+                break
+
+    # 剥离 .openscreen 或 .openscreen.json 得到基础名
+    stem = proj_file.name
+    for suf in (".openscreen.json", ".openscreen"):
+        if stem.lower().endswith(suf):
+            stem = stem[:-len(suf)]
+            break
+
+    if not cand_mp4:
+        same_dir_mp4 = proj_file.parent / f"{stem}.mp4"
+        if same_dir_mp4.exists():
+            cand_mp4 = same_dir_mp4
+        else:
+            for d in get_openscreen_project_dirs():
+                try_mp4 = d / f"{stem}.mp4"
+                if try_mp4.exists():
+                    cand_mp4 = try_mp4
+                    break
+
+    # 查找配套 .cursor.json
+    cursor_file = None
+    cursor_cands = []
+    if cand_mp4:
+        cursor_cands.append(Path(str(cand_mp4) + ".cursor.json"))
+        cursor_cands.append(cand_mp4.with_suffix(".cursor.json"))
+    cursor_cands.append(proj_file.parent / f"{stem}.mp4.cursor.json")
+    cursor_cands.append(proj_file.parent / f"{stem}.cursor.json")
+    for d in get_openscreen_project_dirs():
+        cursor_cands.append(d / f"{stem}.mp4.cursor.json")
+        cursor_cands.append(d / f"{stem}.cursor.json")
+    for cc in cursor_cands:
+        if cc.exists() and cc.is_file():
+            cursor_file = cc
+            break
+
+    return cand_mp4, cursor_file
+
+
+def _parse_range_ms(item: dict, ref_dur_sec: float = 0.0) -> tuple:
+    """
+    【V3.3 统一时间区间解析】兼容新旧 OpenScreen 的 startMs/endMs 与 start/end（秒或毫秒智能判定），统一返回 (start_ms, end_ms)
+    """
+    if not isinstance(item, dict):
+        return 0.0, 0.0
+    ms_pairs = (("startMs", "endMs"), ("startTimeMs", "endTimeMs"), ("fromMs", "toMs"))
+    for ks, ke in ms_pairs:
+        if ks in item or ke in item:
+            return float(item.get(ks, 0) or 0), float(item.get(ke, 0) or 0)
+
+    gen_pairs = (("start", "end"), ("startTime", "endTime"), ("from", "to"))
+    for ks, ke in gen_pairs:
+        if ks in item or ke in item:
+            s_val = float(item.get(ks, 0) or 0)
+            e_val = float(item.get(ke, 0) or 0)
+            # 智能单位判定：若已有参考视频秒数且数值超过参考秒数 1.5 倍，或任一值 > 1000 且未显式标秒，则本身已是毫秒
+            is_ms = False
+            if ref_dur_sec > 0 and max(s_val, e_val) > ref_dur_sec * 1.5:
+                is_ms = True
+            elif ref_dur_sec <= 0 and max(s_val, e_val) > 3600:
+                is_ms = True
+            if is_ms:
+                return s_val, e_val
+            return s_val * 1000.0, e_val * 1000.0
+    return 0.0, 0.0
+
+
+def _extract_project_zooms_and_trims(data: dict, ref_dur_sec: float = 0.0) -> tuple:
+    """
+    【V3.3 全版本 OpenScreen 工程结构解析】
+    兼容：
+    - 旧版：editor.zoomRegions / editor.trimRegions (startMs/endMs)
+    - 新版：顶层 zoomRanges / zoomRegions / trimRanges / trimRegions（以及 timeline.* / editor.zoomRanges）
+    返回归一化后的 (zooms, trims)，每项均包含标准 startMs、endMs 与 focus {cx, cy}。
+    """
+    if not isinstance(data, dict):
+        return [], []
+    ed = data.get("editor") if isinstance(data.get("editor"), dict) else {}
+    tl = data.get("timeline") if isinstance(data.get("timeline"), dict) else {}
+
+    raw_zooms = (
+        ed.get("zoomRegions")
+        or data.get("zoomRanges")
+        or ed.get("zoomRanges")
+        or data.get("zoomRegions")
+        or tl.get("zoomRanges")
+        or tl.get("zoomRegions")
+        or data.get("zooms")
+        or ed.get("zooms")
+        or []
+    )
+    raw_trims = (
+        ed.get("trimRegions")
+        or data.get("trimRanges")
+        or ed.get("trimRanges")
+        or data.get("trimRegions")
+        or tl.get("trimRanges")
+        or tl.get("trimRegions")
+        or data.get("trims")
+        or ed.get("trims")
+        or []
+    )
+
+    # 先判断整个数组的尺度（避免第一条 0.5s 被误判而后面是 15000ms）
+    def _infer_array_is_ms(arr: list) -> bool:
+        max_v = 0.0
+        has_ms_key = False
+        for it in arr:
+            if not isinstance(it, dict):
+                continue
+            if any(k in it for k in ("startMs", "endMs", "startTimeMs", "endTimeMs", "fromMs", "toMs")):
+                has_ms_key = True
+                break
+            for k in ("start", "end", "startTime", "endTime", "from", "to"):
+                if k in it and it.get(k) is not None:
+                    try:
+                        max_v = max(max_v, float(it.get(k)))
+                    except Exception:
+                        pass
+        if has_ms_key:
+            return True
+        if ref_dur_sec > 0 and max_v > ref_dur_sec * 1.5:
+            return True
+        if ref_dur_sec <= 0 and max_v > 1000:
+            return True
+        return False
+
+    def _norm_items(arr: list, keep_focus: bool = False) -> list:
+        if not isinstance(arr, list):
+            return []
+        arr_is_ms = _infer_array_is_ms(arr)
+        out = []
+        for it in arr:
+            if not isinstance(it, dict):
+                continue
+            if any(k in it for k in ("startMs", "endMs", "startTimeMs", "endTimeMs", "fromMs", "toMs")):
+                s_ms, e_ms = _parse_range_ms(it, ref_dur_sec)
+            else:
+                s_raw = e_raw = None
+                for ks, ke in (("start", "end"), ("startTime", "endTime"), ("from", "to")):
+                    if ks in it or ke in it:
+                        s_raw = float(it.get(ks, 0) or 0)
+                        e_raw = float(it.get(ke, 0) or 0)
+                        break
+                if s_raw is None:
+                    continue
+                s_ms = s_raw if arr_is_ms else s_raw * 1000.0
+                e_ms = e_raw if arr_is_ms else e_raw * 1000.0
+            rec = {"startMs": s_ms, "endMs": e_ms}
+            if keep_focus:
+                foc = it.get("focus") or it.get("target") or it.get("position") or {}
+                if isinstance(foc, dict):
+                    cx = foc.get("cx", foc.get("x", it.get("cx", it.get("x", 0.5))))
+                    cy = foc.get("cy", foc.get("y", it.get("cy", it.get("y", 0.5))))
+                else:
+                    cx = it.get("cx", it.get("x", 0.5))
+                    cy = it.get("cy", it.get("y", 0.5))
+                try:
+                    rec["focus"] = {"cx": float(cx), "cy": float(cy)}
+                except Exception:
+                    rec["focus"] = {"cx": 0.5, "cy": 0.5}
+            out.append(rec)
+        return out
+
+    return _norm_items(raw_zooms, keep_focus=True), _norm_items(raw_trims, keep_focus=False)
+
+
 def find_matching_openscreen_project(video_path: Path, override_proj: str = None) -> tuple:
     """
-    智能多维加权匹配 OpenScreen 项目 (.openscreen) 与鼠标遥测文件 (.cursor.json)
-    支持多文件并发导出场景下的 100% 精准识别：
+    【V3.3 全平台 + 新旧版 OpenScreen 兼容】智能多维加权匹配 OpenScreen 项目 (.openscreen) 与鼠标遥测文件 (.cursor.json)
+    支持多文件并发导出、Windows/macOS/Linux、projects/ 与 recordings/ 分离目录及新版 zoomRanges 结构：
     1. 用户手动指定 override_proj 优先
     2. 同目录下同名项目优先
     3. 多维加权打分匹配：
-       - 微秒级物理时长差值 (dur_diff < 0.05s 得 100 分，自动剔除不同录屏)
-       - 剪辑有效时长判定 (自动扣除 trimRegions)
+       - 微秒级物理时长差值 (dur_diff < 0.05s 得 100 分，支持无 ffprobe 纯 Python MP4 解析)
+       - 剪辑有效时长判定 (自动扣除 trimRegions / trimRanges)
        - 时间戳因果回溯 (export-ts 必须在 recording-ts 之后，且时间差最小)
-       - 运镜与鼠标交互遥测数据丰富度加权
+       - 运镜 (zoomRegions / zoomRanges) 与鼠标交互遥测数据丰富度加权
     返回: (proj_file, cursor_file, match_info)
     """
     if not video_path:
         return None, None, {"matched": False, "reason": "未指定视频路径"}
     video_path = Path(video_path)
 
-    # 1. 用户显式指定优先
+    # 1. 用户显式指定优先（在所有工程目录中查找）
     if override_proj:
-        target = OPENSCREEN_RECORDINGS_DIR / override_proj
-        if target.exists():
-            c_file = Path(str(target.with_suffix(".mp4")) + ".cursor.json")
-            return target, (c_file if c_file.exists() else None), {
+        target = None
+        ov_p = Path(override_proj)
+        if ov_p.exists() and ov_p.is_file():
+            target = ov_p
+        else:
+            for d in get_openscreen_project_dirs():
+                cand_t = d / override_proj
+                if cand_t.exists() and cand_t.is_file():
+                    target = cand_t
+                    break
+        if target and target.exists():
+            try:
+                t_data = json.loads(target.read_text(encoding="utf-8"))
+            except Exception:
+                t_data = {}
+            _, c_file = _resolve_project_media_and_cursor(target, t_data)
+            return target, c_file, {
                 "matched": True, "projectName": target.name, "confidence": "100%", "reason": "用户手动指定匹配工程"
             }
 
     # 2. 同目录下匹配
-    proj_file = video_path.with_suffix(".openscreen")
-    cursor_file = Path(str(video_path) + ".cursor.json")
-    if proj_file.exists():
-        return proj_file, (cursor_file if cursor_file.exists() else None), {
-            "matched": True, "projectName": proj_file.name, "confidence": "100%", "reason": "同目录下同名工程文件匹配"
-        }
+    for suf in (".openscreen", ".openscreen.json"):
+        proj_file = video_path.with_suffix(suf)
+        if proj_file.exists():
+            try:
+                p_data = json.loads(proj_file.read_text(encoding="utf-8"))
+            except Exception:
+                p_data = {}
+            _, c_file = _resolve_project_media_and_cursor(proj_file, p_data)
+            return proj_file, c_file, {
+                "matched": True, "projectName": proj_file.name, "confidence": "100%", "reason": "同目录下同名工程文件匹配"
+            }
 
-    if not OPENSCREEN_RECORDINGS_DIR.exists():
-        return None, None, {"matched": False, "reason": "OpenScreen 录屏目录不存在"}
-
-    cands = list(OPENSCREEN_RECORDINGS_DIR.glob("*.openscreen"))
+    cands = _collect_all_openscreen_projects()
     if not cands:
-        return None, None, {"matched": False, "reason": "未检测到 OpenScreen 工程"}
+        return None, None, {"matched": False, "reason": "未检测到 OpenScreen 工程（已扫描 projects 与 recordings 目录）"}
 
     v_dur = get_file_duration(video_path)
     exp_ts_match = re.search(r'export-(\d+)', video_path.name)
@@ -669,26 +1059,41 @@ def find_matching_openscreen_project(video_path: Path, override_proj: str = None
 
     scored_cands = []
     for cand in cands:
-        cand_mp4 = cand.with_suffix(".mp4")
-        cand_dur = get_file_duration(cand_mp4) if cand_mp4.exists() else 0.0
-
-        zooms_count = 0
-        effective_dur = cand_dur
+        data = {}
         try:
             data = json.loads(cand.read_text(encoding="utf-8"))
-            trims = data.get("editor", {}).get("trimRegions", [])
-            trim_dur = sum((t.get("endMs", 0) - t.get("startMs", 0)) / 1000 for t in trims)
-            effective_dur = cand_dur - trim_dur
-            zooms_count = len(data.get("editor", {}).get("zoomRegions", []))
         except Exception:
             pass
 
-        dur_diff = abs(effective_dur - v_dur) if v_dur > 0 else 999.0
-        rec_m = re.search(r'recording-(\d+)', cand.name)
+        cand_mp4, c_file = _resolve_project_media_and_cursor(cand, data)
+        cand_dur = get_file_duration(cand_mp4) if (cand_mp4 and cand_mp4.exists()) else 0.0
+        # 若工程 JSON 本身记录了 duration / durationMs 字段且未能读取源 mp4 时长，作为补充时长
+        if cand_dur <= 0 and isinstance(data, dict):
+            raw_d = data.get("durationMs") or (data.get("video") or {}).get("durationMs")
+            if raw_d:
+                cand_dur = float(raw_d) / 1000.0
+            else:
+                raw_s = data.get("duration") or (data.get("video") or {}).get("duration")
+                if raw_s:
+                    raw_s_f = float(raw_s)
+                    cand_dur = (raw_s_f / 1000.0) if raw_s_f > 7200 else raw_s_f
+
+        zooms, trims = _extract_project_zooms_and_trims(data, ref_dur_sec=cand_dur or v_dur)
+        zooms_count = len(zooms)
+        trim_dur = sum(max(0.0, t["endMs"] - t["startMs"]) / 1000.0 for t in trims)
+        effective_dur = max(0.0, cand_dur - trim_dur) if cand_dur > 0 else 0.0
+
+        dur_diff = abs(effective_dur - v_dur) if (v_dur > 0 and effective_dur > 0) else 999.0
+        rec_m = re.search(r'(?:recording|project)-(\d+)', cand.name)
         rec_ts = int(rec_m.group(1)) if rec_m else int(cand.stat().st_mtime * 1000)
 
         score = 0
         reasons = []
+
+        # 如果工程内显式记录的 videoPath 与当前视频同名/同路径，直接加满分
+        if cand_mp4 and cand_mp4.name == video_path.name:
+            score += 120
+            reasons.append("工程记录视频文件名直接匹配")
 
         if dur_diff < 0.05:
             score += 100
@@ -714,8 +1119,7 @@ def find_matching_openscreen_project(video_path: Path, override_proj: str = None
             score += 20
             reasons.append(f"包含 {zooms_count} 处运镜特写")
 
-        c_file = Path(str(cand.with_suffix(".mp4")) + ".cursor.json")
-        has_cursor = c_file.exists()
+        has_cursor = bool(c_file and c_file.exists())
         if has_cursor:
             score += 10
             reasons.append("包含完整鼠标点击遥测")
@@ -732,13 +1136,13 @@ def find_matching_openscreen_project(video_path: Path, override_proj: str = None
     scored_cands.sort(key=lambda x: x["score"], reverse=True)
     best = scored_cands[0]
 
-    # 【V3.2 防外部视频误匹配】：
-    # 非 OpenScreen 导出文件（如手机录屏 ScreenRecording_xxx.MP4）或时长差异过大（dur_diff >= 0.4s 且无时间戳因果证据）时，
-    # 严禁强行硬套毫不相干的旧 .openscreen 工程，应干净返回未匹配，交由 V3.2 视觉场景切换自动分镜接管！
-    if best["dur_diff"] >= 0.4 or (exp_ts is None and best["dur_diff"] >= 0.08):
+    # 【V3.2/V3.3 防外部视频误匹配】：
+    # 非 OpenScreen 导出文件（如手机录屏 ScreenRecording_xxx.MP4）或时长差异过大（dur_diff >= 0.4s 且无直接路径/高分匹配）时，
+    # 严禁强行硬套毫不相干的旧 .openscreen 工程，应干净返回未匹配，交由 V3.2+ 视觉场景切换自动分镜接管！
+    if best["score"] < 120 and (best["dur_diff"] >= 0.4 or (exp_ts is None and best["dur_diff"] >= 0.08)):
         return None, None, {
             "matched": False,
-            "reason": "外部录屏视频（自动启用 V3.2 视觉场景切换智能分镜）",
+            "reason": "外部录屏视频（自动启用 V3.3 视觉场景切换智能分镜）",
             "durDiff": round(best["dur_diff"], 3)
         }
 
@@ -755,23 +1159,21 @@ def find_matching_openscreen_project(video_path: Path, override_proj: str = None
     return best["cand"], best["cursor"], match_info
 
 def list_available_openscreen_projects() -> list:
-    """枚举当前系统中的所有 OpenScreen 录制工程"""
-    if not OPENSCREEN_RECORDINGS_DIR.exists():
-        return []
+    """【V3.3】枚举当前系统中的所有 OpenScreen 录制工程（同时扫描 projects/ 与 recordings/ 并兼容新版 zoomRanges）"""
     projs = []
-    for cand in sorted(OPENSCREEN_RECORDINGS_DIR.glob("*.openscreen"), key=os.path.getmtime, reverse=True):
-        cand_mp4 = cand.with_suffix(".mp4")
-        dur = get_file_duration(cand_mp4) if cand_mp4.exists() else 0.0
-        zooms = 0
+    for cand in sorted(_collect_all_openscreen_projects(), key=os.path.getmtime, reverse=True):
+        data = {}
         try:
-            d = json.loads(cand.read_text(encoding="utf-8"))
-            zooms = len(d.get("editor", {}).get("zoomRegions", []))
+            data = json.loads(cand.read_text(encoding="utf-8"))
         except Exception:
             pass
+        cand_mp4, _ = _resolve_project_media_and_cursor(cand, data)
+        dur = get_file_duration(cand_mp4) if (cand_mp4 and cand_mp4.exists()) else 0.0
+        zooms, _ = _extract_project_zooms_and_trims(data, ref_dur_sec=dur)
         projs.append({
             "name": cand.name,
             "duration": round(dur, 1),
-            "zooms": zooms,
+            "zooms": len(zooms),
             "mtime": cand.stat().st_mtime
         })
     return projs
@@ -793,7 +1195,7 @@ def _adjust_ms_for_trims(raw_ms: float, trims: list, is_trimmed_export: bool):
     return round(max(0.0, raw_ms - deducted_ms) / 1000.0, 1)
 
 def extract_openscreen_beats(video_path: Path, override_proj: str = None):
-    """提取视频相关的 OpenScreen 动作节拍 (镜头特写 + 鼠标交互)"""
+    """【V3.3】提取视频相关的 OpenScreen 动作节拍 (兼容旧版 zoomRegions 与新版顶层 zoomRanges + 鼠标交互)"""
     beats = []
     if not video_path:
         return beats
@@ -806,17 +1208,16 @@ def extract_openscreen_beats(video_path: Path, override_proj: str = None):
     if proj_file and proj_file.exists():
         try:
             data = json.loads(proj_file.read_text(encoding="utf-8"))
-            trims = data.get("editor", {}).get("trimRegions", []) or []
+            v_dur = get_file_duration(video_path)
+            cand_mp4, _ = _resolve_project_media_and_cursor(proj_file, data)
+            cand_dur = get_file_duration(cand_mp4) if (cand_mp4 and cand_mp4.exists()) else 0.0
+            zooms, trims = _extract_project_zooms_and_trims(data, ref_dur_sec=cand_dur or v_dur)
             if trims:
-                v_dur = get_file_duration(video_path)
-                cand_mp4 = proj_file.with_suffix(".mp4")
-                cand_dur = get_file_duration(cand_mp4) if cand_mp4.exists() else 0.0
-                trim_dur = sum((t.get("endMs", 0) - t.get("startMs", 0)) / 1000.0 for t in trims)
+                trim_dur = sum(max(0.0, t["endMs"] - t["startMs"]) / 1000.0 for t in trims)
                 effective_dur = max(0.0, cand_dur - trim_dur)
                 if v_dur > 0 and cand_dur > 0 and abs(v_dur - effective_dur) < abs(v_dur - cand_dur):
                     is_trimmed_export = True
 
-            zooms = data.get("editor", {}).get("zoomRegions", [])
             for z in zooms:
                 s_sec = _adjust_ms_for_trims(float(z.get("startMs", 0)), trims, is_trimmed_export)
                 e_sec = _adjust_ms_for_trims(float(z.get("endMs", 0)), trims, is_trimmed_export)
@@ -1616,18 +2017,31 @@ def build_bilingual_ass(
     bilingual_items: list,
     font_name: str,
     font_size: float = 10.5,
-    margin_v: int = 18
+    margin_v: int = 18,
+    dock_mode: bool = False
 ) -> str:
     """
     构建电影级双语分级排版 ASS 字幕文件：
     - 使用与 FFmpeg SRT 默认一致的 384x288 虚拟分辨率，保持字号视觉尺度完全一致
-    - 主行（上方）：清晰纯白 + 细腻深色描边阴影
-    - 副行（下方）：按主字号 78% 缩放 + 柔和银灰色调，WrapStyle=0 智能均衡换行，减少底栏遮挡
+    - 常规模式：清晰纯白 + 细腻深色半透明底框
+    - 【V3.3 底部独立字幕槽模式 (dock_mode=True)】：去除多余灰底盒，在视频下方专属深空灰字幕带内纯净居中排布，100% 零遮挡操作画面
     """
-    main_fs = max(7.0, float(font_size or 10.5))
-    sub_fs = round(max(6.2, main_fs * 0.78), 1)
+    raw_fs = max(7.0, float(font_size or 10.5))
+    main_fs = round(min(9.4, raw_fs * 0.88), 1) if dock_mode else raw_fs
+    sub_fs = round(max(6.2, main_fs * 0.80), 1)
     safe_font = str(font_name or "PingFang SC").replace(",", " ")
-    safe_margin_v = max(10, int(margin_v or 18))
+    safe_margin_v = 7 if dock_mode else max(10, int(margin_v or 18))
+
+    if dock_mode:
+        style_line = (
+            f"Style: Default,{safe_font},{main_fs},&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,"
+            f"0,0,0,0,100,100,0,0,1,0.3,0.6,2,16,16,{safe_margin_v},1\n\n"
+        )
+    else:
+        style_line = (
+            f"Style: Default,{safe_font},{main_fs},&H00FFFFFF,&H00FFFFFF,&HFF000000,&H75000000,"
+            f"0,0,0,0,100,100,0,0,4,0,2.2,2,14,14,{safe_margin_v},1\n\n"
+        )
 
     header = (
         "[Script Info]\n"
@@ -1640,8 +2054,7 @@ def build_bilingual_ass(
         "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "
         "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, "
         "Alignment, MarginL, MarginR, MarginV, Encoding\n"
-        f"Style: Default,{safe_font},{main_fs},&H00FFFFFF,&H00FFFFFF,&HFF000000,&H75000000,"
-        f"0,0,0,0,100,100,0,0,4,0,2.2,2,14,14,{safe_margin_v},1\n\n"
+        + style_line +
         "[Events]\n"
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
     )

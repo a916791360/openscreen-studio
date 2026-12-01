@@ -43,31 +43,14 @@ from ai_script_generator import (
     build_bilingual_ass,
     align_tts_to_phases,
     generate_sync_check_grid,
+    get_file_duration,
+    get_openscreen_recordings_dir,
     safe_duration,
     CHARS_PER_SECOND
 )
 
 PORT = int(os.environ.get("PORT", 8765))
 BASE_DIR = Path(__file__).resolve().parent
-
-def get_openscreen_recordings_dir() -> Path:
-    """跨平台动态获取 OpenScreen 录屏工程存储目录 (支持 macOS, Windows, Linux)"""
-    if sys.platform == 'win32':
-        app_data = os.environ.get('APPDATA')
-        if app_data:
-            p = Path(app_data) / 'openscreen/recordings'
-            if p.exists():
-                return p
-        return Path.home() / 'AppData/Roaming/openscreen/recordings'
-    elif sys.platform == 'darwin':
-        return Path.home() / 'Library/Application Support/openscreen/recordings'
-    else:
-        xdg_config = os.environ.get('XDG_CONFIG_HOME')
-        if xdg_config:
-            p = Path(xdg_config) / 'openscreen/recordings'
-            if p.exists():
-                return p
-        return Path.home() / '.config/openscreen/recordings'
 
 def get_subtitle_font() -> str:
     """根据操作系统选用最优中文字体，避免 Windows/Linux 缺少苹方产生乱码"""
@@ -415,7 +398,7 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
     <div style="max-width: 1400px; margin: 0 auto; padding: 10px 20px; display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;">
       <div style="display: flex; align-items: center; gap: 10px;">
         <span style="font-weight: 700; font-size: 13px; letter-spacing: 0.5px; color: var(--text-primary);">OPENSCREEN STUDIO</span>
-        <span class="tag mono tag-active" style="font-size: 10px;">V3.2</span>
+        <span class="tag mono tag-active" style="font-size: 10px;">V3.3</span>
         <select id="history-project-select" onchange="loadHistoryProject(this.value)" title="一键回载历史项目快照（还原视频、文案、分镜秒数、打码区间与音色）" style="background: var(--bg-well); border: 1px solid var(--border-default); color: var(--text-primary); border-radius: 6px; padding: 3px 8px; font-size: 11px; max-width: 240px; outline: none; cursor: pointer;">
           <option value="">📂 历史项目回载 (0)</option>
         </select>
@@ -613,6 +596,10 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
               <label style="display: flex; align-items: center; gap: 6px; font-size: 11px; cursor: pointer; user-select: none; color: var(--text-primary);">
                 <input type="checkbox" id="burn-sub-toggle" checked style="accent-color: var(--color-accent);">
                 <span>压制字幕</span>
+              </label>
+              <label style="display: flex; align-items: center; gap: 6px; font-size: 11px; cursor: pointer; user-select: none; color: var(--text-primary);" title="V3.3 零遮挡模式：原画面 100% 不缩放，在视频底部外扩专属深色字幕槽，无论如何运镜放大永不遮挡按钮与弹窗">
+                <input type="checkbox" id="subtitle-dock-toggle" style="accent-color: var(--color-accent);">
+                <span>底部独立字幕槽 (零遮挡)</span>
               </label>
               <label style="display: flex; align-items: center; gap: 6px; font-size: 11px; cursor: pointer; user-select: none; color: var(--text-primary);" title="开启后将自动调用已绑定的 AI 大模型，将同步字幕翻译为双语对照字幕">
                 <input type="checkbox" id="bilingual-sub-toggle" onchange="handleBilingualToggle()" style="accent-color: var(--color-accent);">
@@ -1509,22 +1496,25 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
       try {
         const res = await fetch('/api/recordings');
         const items = await res.json();
+        window._mediaLibraryItems = items || [];
         if (items.length === 0) {
           listEl.innerHTML = '<div style="color: var(--text-muted); text-align: center; padding: 12px;">暂无视频。可点击上方按钮导入。</div>';
+          const bTxt = document.getElementById('beats-breakdown-text');
+          if (bTxt) bTxt.innerText = '等待导入或选择视频';
           return;
         }
 
         listEl.innerHTML = items.map((item, idx) => `
-          <div class="card" data-path="${item.path}" style="padding: 8px 10px; margin-bottom: 6px; cursor: pointer; display: flex; justify-content: space-between; align-items: center; border: 1px solid ${item.path === activeVideoPath ? 'var(--color-accent)' : 'var(--border-subtle)'}; background: ${item.path === activeVideoPath ? 'var(--color-accent-subtle)' : 'var(--bg-surface-raised)'}; transition: transform 120ms ease-out;"
-               onclick="selectVideo('${item.path}', ${item.duration}, ${item.isExported})">
+          <div class="card" data-idx="${idx}" style="padding: 8px 10px; margin-bottom: 6px; cursor: pointer; display: flex; justify-content: space-between; align-items: center; border: 1px solid ${item.path === activeVideoPath ? 'var(--color-accent)' : 'var(--border-subtle)'}; background: ${item.path === activeVideoPath ? 'var(--color-accent-subtle)' : 'var(--bg-surface-raised)'}; transition: transform 120ms ease-out;"
+               onclick="selectVideoByIdx(${idx})">
             <div style="overflow: hidden; padding-right: 8px;">
               <div style="display: flex; align-items: center; gap: 6px;">
-                <span style="font-weight: 600; font-size: 12px; text-overflow: ellipsis; white-space: nowrap; overflow: hidden; color: var(--text-primary);">${item.name}</span>
+                <span style="font-weight: 600; font-size: 12px; text-overflow: ellipsis; white-space: nowrap; overflow: hidden; color: var(--text-primary);">${escapeHtml(item.name)}</span>
                 ${item.isExported ? '<span class="tag tag-active" style="font-size: 9px; padding: 1px 5px;">运镜成片</span>' : '<span class="tag" style="font-size: 9px; padding: 1px 5px;">原始录制</span>'}
               </div>
               <div class="mono" style="font-size: 10px; color: var(--text-muted); margin-top: 3px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
-                <span>${item.source} · ${item.size} · 时长 ${item.durationText}</span>
-                ${item.matchedProject ? `<span style="color: var(--color-accent-text); font-weight: 500;">匹配工程: ${item.matchedProject} (${item.matchConfidence})</span>` : ''}
+                <span>${escapeHtml(item.source)} · ${escapeHtml(item.size)} · 时长 ${escapeHtml(item.durationText)}</span>
+                ${item.matchedProject ? `<span style="color: var(--color-accent-text); font-weight: 500;">匹配工程: ${escapeHtml(item.matchedProject)} (${escapeHtml(item.matchConfidence)})</span>` : ''}
               </div>
             </div>
             <span class="tag mono ${item.path === activeVideoPath ? 'tag-active' : ''}">${item.path === activeVideoPath ? 'ACTIVE' : 'SELECT'}</span>
@@ -1537,7 +1527,16 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
         }
       } catch (err) {
         listEl.innerHTML = '<div style="color: var(--color-danger); padding: 8px;">拉取媒体失败</div>';
+        const bTxt = document.getElementById('beats-breakdown-text');
+        if (bTxt) bTxt.innerText = '媒体列表拉取失败';
       }
+    }
+
+    function selectVideoByIdx(idx) {
+      const items = window._mediaLibraryItems || [];
+      const it = items[idx];
+      if (!it) return;
+      selectVideo(it.path, it.duration, it.isExported);
     }
 
     async function selectVideo(path, duration, isExp) {
@@ -2241,6 +2240,7 @@ ${p.hint}
       const v = parseInt(document.getElementById('rate-slider').value, 10);
       const rateStr = v >= 0 ? `+${v}%` : `${v}%`;
       const burnSubs = document.getElementById('burn-sub-toggle').checked;
+      const subtitleDock = document.getElementById('subtitle-dock-toggle') ? document.getElementById('subtitle-dock-toggle').checked : false;
       const holdLastFrame = document.getElementById('hold-last-frame-toggle') ? document.getElementById('hold-last-frame-toggle').checked : true;
       const fontSize = document.getElementById('sub-fontsize-select').value || "10.5";
 
@@ -2254,6 +2254,7 @@ ${p.hint}
             voice: activeVoice,
             rate: rateStr,
             burnSubtitles: burnSubs,
+            subtitleDock: subtitleDock,
             fontSize: fontSize,
             holdLastFrame: holdLastFrame,
             bilingualSubtitles: bilingualSubs,
@@ -2330,12 +2331,28 @@ def get_edge_tts_cmd():
     return [sys.executable, "-m", "edge_tts"]
 
 def get_video_duration(file_path):
+    """【V3.3】复用三层降级时长解析（ffprobe -> ffmpeg -> 纯 Python MP4 mvhd 解析）"""
+    return get_file_duration(Path(file_path)) if file_path else 0.0
+
+def get_video_resolution(file_path) -> tuple:
+    """获取视频像素宽高 (width, height)，失败时返回 (0, 0)"""
     try:
-        dur_cmd = ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", str(file_path)]
-        res = subprocess.run(dur_cmd, capture_output=True, text=True)
-        return float(res.stdout.strip())
+        if shutil.which("ffprobe"):
+            res = subprocess.run(
+                ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "csv=s=x:p=0", str(file_path)],
+                capture_output=True, text=True, timeout=5
+            )
+            parts = res.stdout.strip().split("x")
+            if len(parts) == 2:
+                return int(parts[0]), int(parts[1])
+        if shutil.which("ffmpeg"):
+            res = subprocess.run(["ffmpeg", "-hide_banner", "-i", str(file_path)], capture_output=True, text=True, timeout=5)
+            m = re.search(r"Video:.*?,\s*(\d{3,5})x(\d{3,5})", res.stderr or "")
+            if m:
+                return int(m.group(1)), int(m.group(2))
     except Exception:
-        return 0.0
+        pass
+    return 0, 0
 
 def sanitize_srt(raw_text: str) -> str:
     """保证 SRT 格式纯净：精确递增编号、严谨时间戳、彻底剔除多余数字或空行"""
@@ -2809,6 +2826,7 @@ class WorkbenchHandler(SimpleHTTPRequestHandler):
                 voice_id = str(data.get("voice") or "xiaoxiao")
                 rate = str(data.get("rate") or "+0%")
                 burn_subs = bool(data.get("burnSubtitles", True))
+                subtitle_dock = bool(data.get("subtitleDock", False))
                 hold_last_frame = bool(data.get("holdLastFrame", True))
                 bilingual_subs = bool(data.get("bilingualSubtitles", False))
                 target_lang = str(data.get("targetLanguage") or "English").strip() or "English"
@@ -2936,7 +2954,8 @@ class WorkbenchHandler(SimpleHTTPRequestHandler):
                                     bilingual_items,
                                     font_name=get_subtitle_font(),
                                     font_size=font_size,
-                                    margin_v=max(14, margin_v - 4)
+                                    margin_v=max(14, margin_v - 4),
+                                    dock_mode=subtitle_dock
                                 )
                                 ass_path.write_text(ass_content, encoding="utf-8")
                                 use_ass_file = True
@@ -2966,7 +2985,16 @@ class WorkbenchHandler(SimpleHTTPRequestHandler):
                     pad_dur = round(actual_a_dur - actual_v_dur + 0.5, 2)
                     v_filters.append(f"tpad=stop_mode=clone:stop_duration={pad_dur}")
 
-                # FFmpeg 压制合成 (双语优先使用分级排版 ASS；单语保持紧凑黑底样式)
+                # 【V3.3 底部独立字幕槽 (方案 B · 原画面 100% 不缩放 + 底部外扩专属字幕带，永不遮挡按钮与弹窗)】
+                dock_pad_filter = ""
+                if burn_subs and subtitle_dock:
+                    vw, vh = get_video_resolution(video_path)
+                    if vw > 0 and vh > 0:
+                        ratio = 0.141 if bilingual_applied else 0.105
+                        pad_h = max(72, int(round((vh * ratio) / 2.0)) * 2)
+                        dock_pad_filter = f"pad={vw}:{vh + pad_h}:0:0:color=#0d1117"
+
+                # FFmpeg 压制合成 (双语优先使用分级排版 ASS；单语保持紧凑黑底或纯净字幕槽样式)
                 sub_filter_str = ""
                 if burn_subs and use_ass_file and ass_path.exists():
                     escaped_ass = str(ass_path.resolve()).replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
@@ -2974,14 +3002,22 @@ class WorkbenchHandler(SimpleHTTPRequestHandler):
                 elif burn_subs and srt_path.exists():
                     escaped_srt = str(srt_path.resolve()).replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
                     sub_font = get_subtitle_font()
-                    sub_filter_str = (
-                        f"subtitles='{escaped_srt}':force_style="
-                        f"'Fontname={sub_font},FontSize={font_size},PrimaryColour=&H00FFFFFF,OutlineColour=&H75000000,"
-                        f"BackColour=&H75000000,BorderStyle=3,Outline=2.5,Shadow=0,MarginV={margin_v}'"
-                    )
+                    if subtitle_dock and dock_pad_filter:
+                        dock_fs = round(min(9.8, float(font_size) * 0.92), 1)
+                        sub_filter_str = (
+                            f"subtitles='{escaped_srt}':force_style="
+                            f"'Fontname={sub_font},FontSize={dock_fs},PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,"
+                            f"BackColour=&H00000000,BorderStyle=1,Outline=0.3,Shadow=0.6,MarginV=8'"
+                        )
+                    else:
+                        sub_filter_str = (
+                            f"subtitles='{escaped_srt}':force_style="
+                            f"'Fontname={sub_font},FontSize={font_size},PrimaryColour=&H00FFFFFF,OutlineColour=&H75000000,"
+                            f"BackColour=&H75000000,BorderStyle=3,Outline=2.5,Shadow=0,MarginV={margin_v}'"
+                        )
 
                 if blur_zones:
-                    # 使用 filter_complex 串联任意个区间局部高斯模糊 + 字幕烧录（单次压制无损画质）
+                    # 使用 filter_complex 串联任意个区间局部高斯模糊 -> 底部外扩字幕槽 -> 字幕烧录（单次压制无损画质）
                     fc_parts = []
                     prev_lbl = "[0:v]"
                     if v_filters:
@@ -2998,8 +3034,9 @@ class WorkbenchHandler(SimpleHTTPRequestHandler):
                             f"[bm{b_i}][bl{b_i}]overlay=W*{bz['x']:.4f}:H*{bz['y']:.4f}:enable='{en}'{next_lbl}"
                         )
                         prev_lbl = next_lbl
-                    if sub_filter_str:
-                        fc_parts.append(f"{prev_lbl}{sub_filter_str}[vout]")
+                    tail_filters = [f for f in (dock_pad_filter, sub_filter_str) if f]
+                    if tail_filters:
+                        fc_parts.append(f"{prev_lbl}{','.join(tail_filters)}[vout]")
                         prev_lbl = "[vout]"
                     ff_cmd = [
                         "ffmpeg", "-y",
@@ -3018,6 +3055,8 @@ class WorkbenchHandler(SimpleHTTPRequestHandler):
                         str(final_video)
                     ]
                 else:
+                    if dock_pad_filter:
+                        v_filters.append(dock_pad_filter)
                     if sub_filter_str:
                         v_filters.append(sub_filter_str)
                     combined_vf = ",".join(v_filters)
