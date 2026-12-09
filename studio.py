@@ -1024,16 +1024,54 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
       } catch (e) {}
     }
 
+    function renderStoryboardPhasesBar(phases, duration) {
+      const phasesBar = document.getElementById('phases-storyboard-bar');
+      if (!phasesBar) return;
+      if (!Array.isArray(phases) || phases.length === 0) {
+        phasesBar.innerHTML = '';
+        return;
+      }
+      phasesBar.innerHTML = phases.map(p => {
+        const isZoom = p.type === 'zoom';
+        const bg = isZoom ? 'var(--color-accent-subtle)' : 'var(--bg-surface-raised)';
+        const border = isZoom ? 'rgba(59,130,246,0.3)' : 'var(--border-subtle)';
+        const dur = Number(p.duration) > 0 ? Number(p.duration) : Math.max(0.5, (Number(p.end) || 0) - (Number(p.start) || 0) || 4);
+        const labelFirst = String(p.label || '').split(' ')[0];
+        return `
+          <div class="phase-storyboard-block mono" data-index="${p.index}"
+               style="flex: ${dur}; min-width: 48px; background: ${bg}; border: 1px solid ${border}; border-radius: 4px; padding: 2px 4px; font-size: 9.5px; display: flex; flex-direction: column; justify-content: center; align-items: center; cursor: pointer; transition: transform 120ms ease, box-shadow 120ms ease; overflow: hidden; white-space: nowrap; text-overflow: ellipsis;"
+               onclick="seekToPhase(${p.index}, ${p.start})" title="分镜 P${p.index} [${p.start}s~${p.end}s] ${p.label || ''}
+${p.hint || ''}
+预算 ${p.char_budget || '--'} 字 (点击跳转)">
+            <span style="font-weight: 600; color: ${isZoom ? 'var(--color-accent-text)' : 'var(--text-primary)'}; pointer-events: none;">P${p.index} ${p.start}s</span>
+            <span style="font-size: 8.5px; color: var(--text-muted); pointer-events: none;">${labelFirst}</span>
+          </div>
+        `;
+      }).join('');
+    }
+
     async function loadHistoryProject(idxStr) {
       if (idxStr === '') return;
       const proj = historyProjects[parseInt(idxStr, 10)];
       if (!proj) return;
       if (proj.videoPath) {
-        await selectVideo(proj.videoPath, proj.videoName || '历史项目视频', true);
+        const libItems = window._mediaLibraryItems || [];
+        const libMatch = libItems.find(it => it && it.path === proj.videoPath);
+        const lastPhaseEnd = (Array.isArray(proj.phases) && proj.phases.length > 0)
+          ? Number(proj.phases[proj.phases.length - 1].end)
+          : 0;
+        const resolvedDur = Number(proj.duration) > 0
+          ? Number(proj.duration)
+          : (libMatch && Number(libMatch.duration) > 0
+            ? Number(libMatch.duration)
+            : (lastPhaseEnd > 0 ? lastPhaseEnd : 42.5));
+        const isExp = libMatch ? Boolean(libMatch.isExported) : true;
+        await selectVideo(proj.videoPath, resolvedDur, isExp);
       }
       if (Array.isArray(proj.phases) && proj.phases.length > 0) {
         window.activePhases = proj.phases;
         renderStoryboardPhasesBar(window.activePhases, activeDuration);
+        updateStoryboardMonitor();
       }
       if (proj.script) {
         const ta = document.getElementById('script-textarea');
@@ -1056,7 +1094,7 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
         if (deck && player) {
           deck.style.display = 'block';
           player.src = proj.finalVideoUrl;
-          if (badge) badge.innerText = proj.videoName + ' (历史回载)';
+          if (badge) badge.innerText = (proj.videoName || '历史项目') + ' (历史回载)';
           document.getElementById('btn-dl-video').href = proj.finalVideoUrl;
           document.getElementById('btn-dl-mp3').href = proj.audioUrl || '#';
           document.getElementById('btn-dl-srt').href = proj.srtUrl || '#';
@@ -1747,7 +1785,7 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
 
     async function selectVideo(path, duration, isExp) {
       activeVideoPath = path;
-      activeDuration = duration || 42.5;
+      activeDuration = Number(duration) > 0 ? Number(duration) : 42.5;
 
       const motionTag = document.getElementById('video-motion-tag');
       if (motionTag) {
@@ -1929,23 +1967,7 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
         };
 
         // 渲染分镜阶段条
-        if (phasesBar && phases.length > 0) {
-          phasesBar.innerHTML = phases.map(p => {
-            const isZoom = p.type === 'zoom';
-            const bg = isZoom ? 'var(--color-accent-subtle)' : 'var(--bg-surface-raised)';
-            const border = isZoom ? 'rgba(59,130,246,0.3)' : 'var(--border-subtle)';
-            return `
-              <div class="phase-storyboard-block mono" data-index="${p.index}"
-                   style="flex: ${p.duration}; min-width: 48px; background: ${bg}; border: 1px solid ${border}; border-radius: 4px; padding: 2px 4px; font-size: 9.5px; display: flex; flex-direction: column; justify-content: center; align-items: center; cursor: pointer; transition: transform 120ms ease, box-shadow 120ms ease; overflow: hidden; white-space: nowrap; text-overflow: ellipsis;"
-                   onclick="seekToPhase(${p.index}, ${p.start})" title="分镜 P${p.index} [${p.start}s~${p.end}s] ${p.label}
-${p.hint}
-预算 ${p.char_budget} 字 (点击跳转)">
-                <span style="font-weight: 600; color: ${isZoom ? 'var(--color-accent-text)' : 'var(--text-primary)'}; pointer-events: none;">P${p.index} ${p.start}s</span>
-                <span style="font-size: 8.5px; color: var(--text-muted); pointer-events: none;">${p.label.split(' ')[0]}</span>
-              </div>
-            `;
-          }).join('');
-        }
+        renderStoryboardPhasesBar(phases, duration);
 
         // 渲染底部微缩动作标签栏
         if (chips) {
